@@ -544,6 +544,7 @@ class Widget:
             Text: str = ""
             Value: str = ""
             Dictionary: Dict[str, Any] = field(default_factory=dict)  # 数据字典
+            DictionaryList: Dict[str, Any] = field(default_factory=dict)  # 数据字典列表
 
             def __repr__(self) -> str:
                 type_name = "未知类组合框"
@@ -1247,7 +1248,7 @@ class BilibiliUserLogsIn2ConfigFile:
         config = self._read_config()
         if "DefaultUser" not in config:
             log_save(1, f'脚本数据文件中不存在"DefaultUser"字段，尝试创建')
-            config["DefaultUser"] = None
+            config["DefaultUser"] = config.get("default_user")
             self._write_config(config)
             log_save(1, f'success："DefaultUser"字段 创建成功')
 
@@ -1255,7 +1256,10 @@ class BilibiliUserLogsIn2ConfigFile:
         """读取配置文件内容"""
         try:
             with open(self.configPath, 'r', encoding='utf-8') as f:
-                return json.load(f)
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise RuntimeError("配置文件根节点必须是对象")
+            return data
         except (FileNotFoundError, json.JSONDecodeError) as e:
             raise RuntimeError(f"配置文件损坏或格式错误: {str(e)}") from e
 
@@ -1271,15 +1275,13 @@ class BilibiliUserLogsIn2ConfigFile:
         """
         添加新用户配置
         Args:
-            cookies: 包含完整cookie信息的字典，必须包含以下字段：
-                     DedeUserID, DedeUserID__ckMd5, SESSDATA,
-                     bili_jct, buvid3, b_nut
+            cookies: 包含完整cookie信息的字典，至少包含以下字段：
+                     DedeUserID, DedeUserID__ckMd5, SESSDATA, bili_jct
         Raises:
             ValueError: 缺少必要字段或用户已存在时抛出
         """
         required_keys = {
-            "DedeUserID", "DedeUserID__ckMd5", "SESSDATA",
-            "bili_jct", "buvid3", "b_nut"
+            "DedeUserID", "DedeUserID__ckMd5", "SESSDATA", "bili_jct"
         }
         if not required_keys.issubset(cookies.keys()):
             missing = required_keys - cookies.keys()
@@ -1287,14 +1289,17 @@ class BilibiliUserLogsIn2ConfigFile:
 
         uid = str(cookies["DedeUserID"])
         config = self._read_config()
+        multi_users = config.get("users") if isinstance(config.get("users"), dict) else None
 
-        if uid in config:
+        if isinstance(config.get(uid), dict) or (multi_users is not None and uid in multi_users):
             raise ValueError(f"用户 {uid} 已存在")
 
-        config[uid] = cookies
+        config[uid] = dict(cookies)
+        if multi_users is not None:
+            multi_users[uid] = dict(cookies)
         self._write_config(config)
 
-    def delete_user(self, uid: int) -> None:
+    def delete_user(self, uid: Union[int, str]) -> None:
         """
         删除用户配置
         Args:
@@ -1304,15 +1309,20 @@ class BilibiliUserLogsIn2ConfigFile:
         """
         config = self._read_config()
         uid_str = str(uid)
+        multi_users = config.get("users") if isinstance(config.get("users"), dict) else None
 
-        if uid_str not in config:
+        if uid_str not in config and (multi_users is None or uid_str not in multi_users):
             raise ValueError(f"用户 {uid} 不存在")
 
         # 处理默认用户
-        if config["DefaultUser"] == uid_str:
+        if config.get("DefaultUser") == uid_str:
             config["DefaultUser"] = None
+        if config.get("default_user") == uid_str:
+            config["default_user"] = None
 
-        del config[uid_str]
+        config.pop(uid_str, None)
+        if multi_users is not None:
+            multi_users.pop(uid_str, None)
         self._write_config(config)
 
     def update_user(self, cookies: Optional[dict], set_default_user_is: bool = True) -> None:
@@ -1336,6 +1346,8 @@ class BilibiliUserLogsIn2ConfigFile:
             if not set_default_user_is:
                 raise ValueError("传入cookies=None 时必须设置 set_default_user=True")
             config["DefaultUser"] = None
+            if "default_user" in config:
+                config["default_user"] = None
             self._write_config(config)
             return
 
@@ -1346,19 +1358,31 @@ class BilibiliUserLogsIn2ConfigFile:
             raise ValueError(f"缺少必要字段: {', '.join(missing)}")
 
         uid = str(cookies["DedeUserID"])
-        if uid not in config:
+        multi_users = config.get("users") if isinstance(config.get("users"), dict) else None
+        has_legacy = isinstance(config.get(uid), dict)
+        has_multi = multi_users is not None and isinstance(multi_users.get(uid), dict)
+        if not has_legacy and not has_multi:
             raise ValueError(f"用户 {uid} 不存在")
 
-        # 更新用户数据
-        config[uid].update(cookies)
+        # 更新用户数据（同时兼容多文件版 users 结构）
+        if has_legacy:
+            config[uid].update(cookies)
+        else:
+            migrated = {k: v for k, v in multi_users[uid].items() if k != "last_updated"}
+            migrated.update(cookies)
+            config[uid] = migrated
+        if multi_users is not None:
+            multi_users.setdefault(uid, {}).update(cookies)
 
         # 设置默认用户
         if set_default_user_is:
             config["DefaultUser"] = uid
+            if "default_user" in config:
+                config["default_user"] = uid
 
         self._write_config(config)
 
-    def get_cookies(self, uid: Optional[int] = None) -> Optional[dict]:
+    def get_cookies(self, uid: Optional[Union[int, str]] = None) -> Optional[dict]:
         """
         获取指定用户的cookie信息
         Args:
@@ -1369,13 +1393,18 @@ class BilibiliUserLogsIn2ConfigFile:
         config = self._read_config()
         # 如果uid是None表示获取默认用户
         if uid is None:
-            uid = config.get("DefaultUser")
+            uid = config["DefaultUser"] if "DefaultUser" in config else config.get("default_user")
         # 如果默认用户是None输出None
         if uid is None:
             return None
 
         uid_str = str(uid)
-        return config.get(uid_str)
+        if isinstance(config.get(uid_str), dict):
+            return config[uid_str]
+        multi_users = config.get("users")
+        if isinstance(multi_users, dict) and isinstance(multi_users.get(uid_str), dict):
+            return {k: v for k, v in multi_users[uid_str].items() if k != "last_updated"}
+        return None
 
     def get_users(self) -> Dict[int, Optional[str]]:
         """
@@ -1386,18 +1415,26 @@ class BilibiliUserLogsIn2ConfigFile:
             - 键 1~N: 其他用户ID（按插入顺序编号）
         """
         config = self._read_config()
-        # 获取所有用户ID（排除系统字段）
-        user_ids = [
-            uid for uid in config.keys()
+        # 获取所有用户ID（兼容旧格式顶层 UID 与多文件版 users 字典）
+        user_ids: List[str] = [
+            uid for uid, value in config.items()
             if uid not in {"DefaultUser", "0"}  # 过滤系统保留字段
             and uid.isdigit()  # 确保是数字型用户ID
+            and isinstance(value, dict)
         ]
+        multi_users = config.get("users")
+        if isinstance(multi_users, dict):
+            for uid, value in multi_users.items():
+                if uid not in {"0"} and uid.isdigit() and isinstance(value, dict) and uid not in user_ids:
+                    user_ids.append(uid)
         # 构建字典（强制包含 0: None）
+        default_uid = config["DefaultUser"] if "DefaultUser" in config else config.get("default_user")
+        if default_uid is not None:
+            default_uid = str(default_uid)
         users = {
-            0: config.get("DefaultUser")  # 允许 None
+            0: default_uid  # 允许 None
         }
         # 添加其他用户（过滤掉默认用户避免重复）
-        default_uid = config.get("DefaultUser")
         if default_uid and default_uid in user_ids:
             user_ids.remove(default_uid)  # 避免重复
         for idx, uid in enumerate(user_ids, start=1):
@@ -1410,7 +1447,9 @@ class CommonTitlesManager:
     管理用户常用标题的JSON文件
 
     功能:
-    - 管理 {user_id: [title1, title2, ...]} 格式的JSON文件
+    - 兼容旧格式 {user_id: [title1, title2, ...]}
+    - 兼容多文件版 CommonDataManager 格式 {user_id: {"title": [title1, ...], ...}}
+      写入时保留同用户下的其他字段（如 widgetVisibility、danmuSetting 等）
     - 每个用户的标题列表最多包含5个元素
     - 支持增删改查操作
     - 自动创建不存在的目录和文件
@@ -1428,7 +1467,7 @@ class CommonTitlesManager:
         """
         self.directory = Path(directory)
         self.filepath = self.directory / "commonData.json"
-        self.data: Dict[str, List[str]] = {}
+        self.data: Dict[str, Any] = {}
 
         # 确保目录存在
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -1443,7 +1482,12 @@ class CommonTitlesManager:
         """从文件加载数据"""
         try:
             with open(self.filepath, 'r', encoding='utf-8') as f:
-                self.data = json.load(f)
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                self.data = loaded
+            else:
+                self.data = {}
+                self._save_data()
         except (json.JSONDecodeError, FileNotFoundError):
             # 文件为空或格式错误时创建新文件
             self.data = {}
@@ -1454,7 +1498,32 @@ class CommonTitlesManager:
         with open(self.filepath, 'w', encoding='utf-8') as f:
             json.dump(self.data, f, ensure_ascii=False, indent=2)
 
-    def get_titles(self, user_id: str) -> List[str]:
+    def _uses_nested_format(self) -> bool:
+        """当前文件是否已采用多数据类型字典格式"""
+        return any(isinstance(value, dict) for value in self.data.values())
+
+    def _set_user_titles(self, user_key: str, titles: List[str]) -> None:
+        """写回指定用户的标题列表，不覆盖多文件版的其他键"""
+        entry = self.data.get(user_key)
+        if isinstance(entry, dict):
+            if titles:
+                entry["title"] = titles
+            else:
+                entry.pop("title", None)
+                if not entry:
+                    del self.data[user_key]
+        elif isinstance(entry, list):
+            if titles:
+                self.data[user_key] = titles
+            else:
+                del self.data[user_key]
+        elif titles:
+            if self._uses_nested_format():
+                self.data[user_key] = {"title": titles}
+            else:
+                self.data[user_key] = titles
+
+    def get_titles(self, user_id: Optional[Union[str, int]]) -> List[str]:
         """
         获取指定用户的常用标题列表
 
@@ -1464,9 +1533,17 @@ class CommonTitlesManager:
         Returns:
             该用户的常用标题列表（如果没有则为空列表）
         """
-        return self.data.get(user_id, [])
+        if user_id is None:
+            return []
+        entry = self.data.get(str(user_id))
+        if isinstance(entry, list):
+            return list(entry)
+        if isinstance(entry, dict):
+            titles = entry.get("title", [])
+            return list(titles) if isinstance(titles, list) else []
+        return []
 
-    def add_title(self, user_id: str, title: str) -> None:
+    def add_title(self, user_id: Optional[Union[str, int]], title: Optional[str]) -> None:
         """
         为用户添加新标题
 
@@ -1479,7 +1556,10 @@ class CommonTitlesManager:
             user_id: 用户ID
             title: 要添加的标题
         """
-        titles = self.get_titles(user_id)
+        if user_id is None or title is None or title == "":
+            return
+        user_key = str(user_id)
+        titles = self.get_titles(user_key)
 
         # 移除重复项（如果存在）
         if title in titles:
@@ -1493,10 +1573,10 @@ class CommonTitlesManager:
             titles = titles[:5]
 
         # 更新数据并保存
-        self.data[user_id] = titles
+        self._set_user_titles(user_key, titles)
         self._save_data()
 
-    def remove_title(self, user_id: str, title: str) -> bool:
+    def remove_title(self, user_id: Optional[Union[str, int]], title: str) -> bool:
         """
         移除用户的指定标题
 
@@ -1508,21 +1588,22 @@ class CommonTitlesManager:
             True: 成功移除
             False: 标题不存在
         """
-        if user_id not in self.data:
+        if user_id is None:
+            return False
+        user_key = str(user_id)
+        if user_key not in self.data:
             return False
 
-        titles = self.data[user_id]
+        titles = self.get_titles(user_key)
 
         if title in titles:
             titles.remove(title)
-            # 如果列表为空，则删除用户条目
-            if not titles:
-                del self.data[user_id]
+            self._set_user_titles(user_key, titles)
             self._save_data()
             return True
         return False
 
-    def update_title(self, user_id: str, old_title: str, new_title: str) -> bool:
+    def update_title(self, user_id: Optional[Union[str, int]], old_title: str, new_title: str) -> bool:
         """
         更新用户的标题
 
@@ -1535,29 +1616,38 @@ class CommonTitlesManager:
             True: 更新成功
             False: 旧标题不存在
         """
-        if user_id not in self.data:
+        if user_id is None:
+            return False
+        user_key = str(user_id)
+        if user_key not in self.data:
             return False
 
-        titles = self.data[user_id]
+        titles = self.get_titles(user_key)
 
         if old_title in titles:
             # 替换标题并移动到列表前面
             index = titles.index(old_title)
             titles.pop(index)
+            if new_title in titles:
+                titles.remove(new_title)
             titles.insert(0, new_title)
+            self._set_user_titles(user_key, titles)
             self._save_data()
             return True
         return False
 
-    def clear_user_titles(self, user_id: str) -> None:
+    def clear_user_titles(self, user_id: Optional[Union[str, int]]) -> None:
         """
         清除指定用户的所有标题
 
         Args:
             user_id: 用户ID
         """
-        if user_id in self.data:
-            del self.data[user_id]
+        if user_id is None:
+            return
+        user_key = str(user_id)
+        if user_key in self.data:
+            self._set_user_titles(user_key, [])
             self._save_data()
 
     def get_all_users(self) -> List[str]:
@@ -1567,7 +1657,7 @@ class CommonTitlesManager:
         Returns:
             用户ID列表
         """
-        return list(self.data.keys())
+        return [uid for uid in self.data.keys() if self.get_titles(uid)]
 
     def get_all_data(self) -> Dict[str, List[str]]:
         """
@@ -1576,7 +1666,7 @@ class CommonTitlesManager:
         Returns:
             完整的{user_id: titles}字典
         """
-        return self.data.copy()
+        return {uid: self.get_titles(uid) for uid in self.data.keys() if self.get_titles(uid)}
 
     def __str__(self) -> str:
         """返回数据的字符串表示"""
@@ -1779,7 +1869,7 @@ def dict2cookie(jsondict: Dict[str, Union[str, int, float, bool]], safe: str = "
     Args:
         jsondict: 包含Cookie键值对的字典
             - 示例: {"name": "value", "age": 20, "secure": True}
-        safe: URL编码中保留的安全字符（默认保留/和:）
+        safe: URL编码中保留的安全字符（默认保留/和:，始终保留已有的百分号编码）
     Returns:
         str: 符合Cookie规范的字符串
             - 示例: "name=value; age=20; secure"
@@ -1803,9 +1893,9 @@ def dict2cookie(jsondict: Dict[str, Union[str, int, float, bool]], safe: str = "
             # 跳过False和None值
             continue
         else:
-            # 其他类型转换为字符串并编码
+            # Set-Cookie 中的值可能已经编码，保留 %，避免将 %2C 再编码为 %252C。
             str_value = str(value)
-            encoded_value = quote(str_value, safe=safe, encoding='utf-8')
+            encoded_value = quote(str_value, safe=safe + '%', encoding='utf-8')
             cookie_parts.append(f"{encoded_key}={encoded_value}")
 
     return "; ".join(cookie_parts)
@@ -2083,17 +2173,10 @@ def qr_text8pil_img(
     # 生成二维码图像
     img = qr.make_image()
 
-    # 创建内存缓冲区用于ASCII输出
+    # 创建内存缓冲区用于ASCII输出（直接传入 out，避免破坏 OBS 的 sys.stdout 重定向）
     output = io.StringIO()
-    sys.stdout = output
-
-    try:
-        # 生成ASCII表示
-        qr.print_ascii(out=None, tty=False, invert=invert)
-        output_str = output.getvalue()
-    finally:
-        # 确保恢复标准输出
-        sys.stdout = sys.__stdout__
+    qr.print_ascii(out=output, tty=False, invert=invert)
+    output_str = output.getvalue()
 
     # 处理颜色反转
     if invert:
@@ -2224,9 +2307,9 @@ def pil_image2zooming(
             raise ValueError("目标宽度必须小于原宽度")
         new_width = target_width
     elif scale_factor:
-        if scale_factor < original_height:
+        if scale_factor >= original_height:
             raise ValueError("比例因子必须小于原高度")
-        if 1 < scale_factor:
+        if scale_factor <= 1:
             raise ValueError("比例因子必须大于1")
         new_width = original_width / scale_factor
     new_height = new_width / width_height_ratio
@@ -2736,7 +2819,7 @@ class BilibiliApiGeneric:
         @return: {'url': 二维码文本, 'qrcode_key': 扫描秘钥}
         """
         api = 'https://passport.bilibili.com/x/passport-login/web/qrcode/generate'
-        url8qrcode_key = requests.get(verify=self.sslVerification, url = api, headers=self.headers).json()
+        url8qrcode_key = requests.get(verify=self.sslVerification, url = api, headers=self.headers, timeout=10).json()
         # print(url8qrcode_key)
         generate_data = url8qrcode_key['data']
         url = generate_data['url']
@@ -2751,7 +2834,7 @@ class BilibiliApiGeneric:
         @rtype: Dict
         """
         api = f'https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key={qrcode_key}'
-        poll_response = requests.get(verify=self.sslVerification, url = api, headers=self.headers)
+        poll_response = requests.get(verify=self.sslVerification, url = api, headers=self.headers, timeout=10)
         poll_return = poll_response.json()
         data = poll_return.get('data') or {}
         cookies: Dict[str, str] = {}
@@ -2783,13 +2866,40 @@ class BilibiliApiGeneric:
             missing = [k for k in required_keys if k not in cookies]
             if missing:
                 # 关键 cookie 缺失时视为登录失败，避免 KeyError 中断轮询
-                log_save(3, f"扫码登录成功但缺少 cookie 字段{missing}，接口返回: {data}")
+                log_save(3, f"扫码登录成功但缺少 cookie 字段{missing}")
                 return {'code': code, 'cookies': {}}
+            # 保留登录响应中下发的设备等附加 Cookie。
+            cookies.update({key: value for key, value in set_cookies.items() if key not in required_keys})
             if data.get('refresh_token'):
                 cookies["refresh_token"] = data['refresh_token']
-            # 补充 cookie
-            buvid3 = requests.get(verify=self.sslVerification, url = f'https://www.bilibili.com/video/', headers=self.headers)
-            cookies.update(buvid3.cookies.get_dict())
+            # 使用登录凭据补充设备 Cookie，并保留登录响应中的原值。
+            cookie_headers = {**self.headers, "Cookie": dict2cookie(cookies)}
+            try:
+                buvid3 = requests.get(
+                    verify=self.sslVerification,
+                    url='https://www.bilibili.com/video/',
+                    headers=cookie_headers,
+                    timeout=10,
+                )
+                for key, value in buvid3.cookies.get_dict().items():
+                    cookies.setdefault(key, value)
+            except Exception as e:
+                log_save(2, f"补充设备 Cookie 失败，已继续使用登录凭据：{e}")
+            if "buvid3" not in cookies:
+                try:
+                    spi_resp = requests.get(
+                        verify=self.sslVerification,
+                        url='https://api.bilibili.com/x/frontend/finger/spi',
+                        headers=cookie_headers,
+                        timeout=10,
+                    )
+                    spi_data = (spi_resp.json() or {}).get("data") or {}
+                    if spi_data.get("b_3"):
+                        cookies.setdefault("buvid3", str(spi_data["b_3"]))
+                    if spi_data.get("b_4"):
+                        cookies.setdefault("buvid4", str(spi_data["b_4"]))
+                except Exception as e:
+                    log_save(2, f"通过 spi 补充 buvid3 失败：{e}")
         return {'code': code, 'cookies': cookies}
 
 # 登陆后才能用的函数
@@ -3405,6 +3515,7 @@ class BilibiliApiMaster:
                 api_url,
                 headers=headers,
                 data=params,
+                verify=self.sslVerification,
                 timeout=10
             )
 
@@ -3579,7 +3690,7 @@ def trigger_frontend_event(event):
     处理推流事件
     """
     log_save(0, f"┏━━━━监测到obs前端事件━━━━━┓")
-    log_save(0, f"┃　　　　监测到obs前端事件　　　　　┃{information4frontend_event[event]}")
+    log_save(0, f"┃　　　　监测到obs前端事件　　　　　┃{information4frontend_event.get(event, f'未知事件({event})')}")
     log_save(0, f"┗━━━━监测到obs前端事件━━━━━┛")
     if event == obs.OBS_FRONTEND_EVENT_STREAMING_STARTED:
         last_status_change = time.time()
@@ -3675,7 +3786,9 @@ def script_defaults(settings):  # 设置其默认值
     log_save(0, f"║╚{4 * '═'}路径变量{4 * '═'}╝")
     log_save(0, f"║╔{6*'═'}设置控件前准备（获取数据）{6*'═'}╗")
     b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
-    b_a_m = BilibiliApiMaster(dict2cookie(b_u_l_c.get_cookies()), GlobalVariableOfData.sslVerification) if b_u_l_c.get_cookies() else None
+    default_cookies = b_u_l_c.get_cookies()
+    has_default_cookies = bool(default_cookies)
+    b_a_m = BilibiliApiMaster(dict2cookie(default_cookies), GlobalVariableOfData.sslVerification) if has_default_cookies else None
     b_a_g = BilibiliApiGeneric(ssl_verification=GlobalVariableOfData.sslVerification)
     # 获取 用户配置文件 中 每一个 用户 的 昵称
     all_is_login4uid = {}
@@ -3683,96 +3796,170 @@ def script_defaults(settings):  # 设置其默认值
     """账号字典"""
     for uid in b_u_l_c.get_users().values():
         if uid:
-            all_is_login4uid[uid] = BilibiliApiMaster(
-                dict2cookie(b_u_l_c.get_cookies(int(uid))), GlobalVariableOfData.sslVerification
-            ).get_nav_info()
-            all_uname4uid[uid] = b_a_g.get_bilibili_user_card(uid)['basic_info']['name']
+            user_cookies = b_u_l_c.get_cookies(int(uid))
+            nav_info = {}
+            if user_cookies:
+                try:
+                    nav_info = BilibiliApiMaster(
+                        dict2cookie(user_cookies), GlobalVariableOfData.sslVerification
+                    ).get_nav_info() or {}
+                except Exception as e:
+                    log_save(2, f"获取用户 {uid} 登录状态失败：{e}")
+            all_is_login4uid[uid] = nav_info
+            card_name = None
+            if not nav_info.get("uname"):
+                try:
+                    card = b_a_g.get_bilibili_user_card(uid)
+                    if isinstance(card, dict) and not card.get("error"):
+                        card_name = (card.get("basic_info") or {}).get("name")
+                except Exception as e:
+                    log_save(2, f"获取用户 {uid} 昵称失败：{e}")
+            all_uname4uid[uid] = nav_info.get("uname") or card_name or f"{uid}（登录已失效）"
     log_save(0, f"║║载入账号字典：{all_uname4uid}")
     default_uid = b_u_l_c.get_users()[0]
     default_nav_info = all_is_login4uid.get(default_uid) or {}
     login_valid = bool(default_nav_info.get("isLogin"))
     """默认账号的 Cookie 是否仍通过 B 站登录校验"""
     # 获取 '登录用户' 的昵称
-    uname = all_uname4uid[b_u_l_c.get_users()[0]] if b_u_l_c.get_cookies() else None
+    uname = all_uname4uid.get(default_uid) if has_default_cookies else None
     """登录用户的昵称，没有登录则为None"""
     login_status_text = (
         f"{uname} 已登录"
         if login_valid
-        else ("登录已失效，请重新扫码登录" if b_u_l_c.get_cookies() else "未登录，请扫码登录")
+        else ("登录已失效，请重新扫码登录" if has_default_cookies else "未登录，请扫码登录")
     )
     log_save(0, f"║║用户：{login_status_text}")
     # 获取 '登录用户' 对应的直播间基础信息
-    room_info_old = b_a_g.get_room_info_old(int(b_u_l_c.get_users()[0])) if b_u_l_c.get_cookies() else None
+    room_info_old = None
+    if has_default_cookies and default_uid:
+        try:
+            room_info_old = b_a_g.get_room_info_old(int(default_uid))
+        except Exception as e:
+            log_save(2, f"获取直播间基础信息失败，已降级继续加载：{e}")
     """直播间基础信息"""
-    log_save(0, f"║║登录账户 的 直播间基础信息：{room_info_old if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 直播间基础信息：{room_info_old if has_default_cookies else f'⚠️未登录账号'}")
     # 获取 '登录用户' 的 直播间状态
-    room_status = room_info_old["roomStatus"] if b_u_l_c.get_cookies() else None
+    room_status = room_info_old.get("roomStatus") if (has_default_cookies and isinstance(room_info_old, dict)) else None
     """登录用户的直播间存在状态"""
-    log_save(0, f"║║登录账户 的 直播间状态：{('有直播间' if room_status else '无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 直播间状态：{('有直播间' if room_status else '无直播间') if has_default_cookies else f'⚠️未登录账号'}")
     # 获取 '登录用户' 的 直播间id
-    room_id = (room_info_old["roomid"] if room_status else None) if b_u_l_c.get_cookies() else None
+    room_id = (room_info_old.get("roomid") if room_status else None) if (has_default_cookies and isinstance(room_info_old, dict)) else None
     """登录用户的直播间id"""
-    log_save(0, f"║║登录账户 的 直播间id：{(room_id if room_status else f'⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 直播间id：{(room_id if room_status else f'⚠️无直播间') if has_default_cookies else f'⚠️未登录账号'}")
     # 获取 '登录用户' 直播间基本信息
-    room_base_info = (b_a_g.get_room_base_info(room_id) if room_status else None) if b_u_l_c.get_cookies() else None
+    room_base_info = None
+    if has_default_cookies and room_status and room_id:
+        try:
+            room_base_info = b_a_g.get_room_base_info(room_id)
+        except Exception as e:
+            log_save(2, f"获取直播间基本信息失败，已降级继续加载：{e}")
     """直播间基本信息"""
-    log_save(0, f"║║登录账户 的 直播间基本信息：{room_base_info if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 直播间基本信息：{room_base_info if has_default_cookies else f'⚠️未登录账号'}")
     # 获取 '登录用户' 直播间封面链接
-    room_cover_url = (room_base_info["cover"] if room_status else None) if b_u_l_c.get_cookies() else None
+    room_cover_url = ((room_base_info or room_info_old or {}).get("cover") if room_status else None) if has_default_cookies else None
     """登录用户直播间封面链接"""
-    log_save(0, f"║║登录账户 的 直播间封面链接：{(room_cover_url if room_status else f'⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 直播间封面链接：{(room_cover_url if room_status else f'⚠️无直播间') if has_default_cookies else f'⚠️未登录账号'}")
     # 获取 '登录用户' 直播间标题
-    room_title = (room_base_info["title"] if room_status else None) if b_u_l_c.get_cookies() else None
+    room_title = ((room_base_info or room_info_old or {}).get("title") if room_status else None) if has_default_cookies else None
     """登录用户直播间标题"""
-    log_save(0, f"║║登录账户 的 直播间标题：{(room_title if room_status else f'⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 直播间标题：{(room_title if room_status else f'⚠️无直播间') if has_default_cookies else f'⚠️未登录账号'}")
     # 创建用户常用直播间标题实例
     c_t_m = CommonTitlesManager(directory=Path(GlobalVariableOfData.scriptsDataDirpath))
-    # 添加当前直播间标题 到 常用直播间标 题配置文件
-    (c_t_m.add_title(b_u_l_c.get_users()[0], room_title) if room_status else None) if b_u_l_c.get_cookies() else None
+    # 添加当前直播间标题 到 常用直播间标题配置文件
+    if has_default_cookies and room_status and default_uid and room_title:
+        c_t_m.add_title(default_uid, room_title)
     # 获取 常用直播间标题
-    common_title4number = {str(number): commonTitle for number, commonTitle in enumerate(c_t_m.get_titles(b_u_l_c.get_users()[0]))}
+    common_title4number = {str(number): commonTitle for number, commonTitle in enumerate(c_t_m.get_titles(default_uid))}
     """常用直播间标题】{'0': 't1', '1': 't2', '2': 't3',}"""
-    log_save(0, f"║║登录账户 的 常用直播间标题：{(common_title4number if room_status else f'⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 常用直播间标题：{(common_title4number if room_status else f'⚠️无直播间') if has_default_cookies else f'⚠️未登录账号'}")
     # 获取 直播间公告
-    room_news = b_a_m.get_room_news(room_id) if room_status and login_valid else ""
+    room_news = b_a_m.get_room_news(room_id) if (b_a_m and room_status and login_valid) else ""
     """直播间公告"""
-    log_save(0, f"║║登录账户 的 直播间公告：{(room_news if room_status else f'⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 直播间公告：{(room_news if room_status else f'⚠️无直播间') if has_default_cookies else f'⚠️未登录账号'}")
     # 获取 '登录用户' 直播间的分区
-    area = ({"parent_area_id": room_base_info["parent_area_id"], "parent_area_name": room_base_info["parent_area_name"], "area_id": room_base_info["area_id"], "area_name": room_base_info["area_name"], } if room_status else None) if b_u_l_c.get_cookies() else None
+    area = (
+        {
+            "parent_area_id": room_base_info["parent_area_id"],
+            "parent_area_name": room_base_info["parent_area_name"],
+            "area_id": room_base_info["area_id"],
+            "area_name": room_base_info["area_name"],
+        }
+        if (has_default_cookies and room_status and isinstance(room_base_info, dict) and room_base_info.get("parent_area_id"))
+        else None
+    )
     """登录用户的直播间分区】{"parent_area_id": 3, "parent_area_name": "手游", "area_id": 255, "area_name": "明日方舟"}"""
-    log_save(0, f"║║登录账户 的 直播间分区数据：{(area if room_status else f'⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 直播间分区数据：{(area if room_status else f'⚠️无直播间') if has_default_cookies else f'⚠️未登录账号'}")
     # 获取 '登录用户' 直播间 常用分区信息
-    common_areas = (b_a_g.get_anchor_common_areas(room_id)["data"] if room_status else None) if b_u_l_c.get_cookies() else None
+    common_areas = None
+    if has_default_cookies and room_status and room_id:
+        try:
+            common_areas = b_a_g.get_anchor_common_areas(room_id).get("data") or []
+        except Exception as e:
+            log_save(2, f"获取常用分区信息失败，已按空列表继续加载：{e}")
+            common_areas = []
     """获取 '登录用户' 直播间 常用分区信息】[{"id": "255", "name": "明日方舟", "parent_id": "3", "parent_name": "手游",}, ]"""
-    log_save(0, f"║║登录账户 的 常用分区信息：{(common_areas if room_status else f'⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 常用分区信息：{(common_areas if room_status else f'⚠️无直播间') if has_default_cookies else f'⚠️未登录账号'}")
     # 获取 '登录用户' 常用直播间分区字典
-    common_area_id_dict_str4common_area_name_dict_str = (({json.dumps({area['parent_id']: area['id']}, ensure_ascii=False): json.dumps({area['parent_name']: area['name']}, ensure_ascii=False) for area in common_areas} if common_areas else {"-1": "无常用分区"}) if room_status else {"-1": '⚠️无直播间'}) if b_u_l_c.get_cookies() else {"-1": "⚠️未登录账号"}
+    common_area_id_dict_str4common_area_name_dict_str = (
+        (
+            {
+                json.dumps({str(item['parent_id']): str(item['id'])}, ensure_ascii=False): json.dumps({item['parent_name']: item['name']}, ensure_ascii=False)
+                for item in common_areas
+            }
+            if common_areas
+            else {"-1": "无常用分区"}
+        )
+        if room_status
+        else {"-1": '⚠️无直播间'}
+    ) if has_default_cookies else {"-1": "⚠️未登录账号"}
     """登录用户的常用直播间分区字典】{'{parent_id: id}': '{parent_name: name}', }"""
-    log_save(0, f"║║登录账户 的 常用直播间分区：{(list(common_area_id_dict_str4common_area_name_dict_str.values()) if room_status else f'⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 常用直播间分区：{(list(common_area_id_dict_str4common_area_name_dict_str.values()) if room_status else f'⚠️无直播间') if has_default_cookies else f'⚠️未登录账号'}")
     # 获取 B站直播分区信息
-    area_obj_list = b_a_g.get_area_obj_list() if b_u_l_c.get_cookies() else None
+    area_obj_list = None
+    if has_default_cookies:
+        try:
+            area_obj_list = b_a_g.get_area_obj_list()
+        except Exception as e:
+            log_save(2, f"获取B站直播分区信息失败，已降级继续加载：{e}")
     """B站直播分区信息"""
-    log_save(0, f"║║获取B站直播分区信息：{area_obj_list if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║获取B站直播分区信息：{area_obj_list if has_default_cookies else f'⚠️未登录账号'}")
     # 获取 直播间父分区数据
-    parent_live_area_name4parent_live_area_id = (({str(AreaObj["id"]): AreaObj["name"] for AreaObj in area_obj_list['data']} | {} if area else {"-1": "请选择一级分区"}) if room_status else {"-1": '⚠️无直播间'}) if b_u_l_c.get_cookies() else {"-1": "⚠️未登录账号"}
+    area_data_list = (area_obj_list or {}).get("data") or []
+    parent_live_area_name4parent_live_area_id = (
+        ({str(AreaObj["id"]): AreaObj["name"] for AreaObj in area_data_list} if area_data_list else {"-1": "请选择一级分区"})
+        if room_status
+        else {"-1": '⚠️无直播间'}
+    ) if has_default_cookies else {"-1": "⚠️未登录账号"}
     """直播间父分区数据"""
-    log_save(0, f"║║获取 直播间父分区数据：{(parent_live_area_name4parent_live_area_id if room_status else '⚠️无直播间') if b_u_l_c.get_cookies() else '⚠️未登录账号'}")
+    log_save(0, f"║║获取 直播间父分区数据：{(parent_live_area_name4parent_live_area_id if room_status else '⚠️无直播间') if has_default_cookies else '⚠️未登录账号'}")
     # 获取 登录账户 的 直播间父分区 对应的 直播间子分区数据
-    sub_live_area_name4sub_live_area_id = (({str(subAreaObj["id"]): subAreaObj["name"] for subAreaObj in [AreaObj["list"] for AreaObj in area_obj_list["data"] if str(area["parent_area_id"]) == str(AreaObj["id"])][0]} if area else {"-1": "请选择一级分区"}) if room_status else {"-1": '⚠️无直播间'}) if b_u_l_c.get_cookies() else {"-1": "⚠️未登录账号"}
+    matched_sub_areas = (
+        next(
+            (AreaObj.get("list") or [] for AreaObj in area_data_list if str(area["parent_area_id"]) == str(AreaObj.get("id"))),
+            [],
+        )
+        if (has_default_cookies and room_status and area and area_data_list)
+        else []
+    )
+    sub_live_area_name4sub_live_area_id = (
+        ({str(subAreaObj["id"]): subAreaObj["name"] for subAreaObj in matched_sub_areas} if matched_sub_areas else {"-1": "请选择一级分区"})
+        if room_status
+        else {"-1": '⚠️无直播间'}
+    ) if has_default_cookies else {"-1": "⚠️未登录账号"}
     """登录账户 的 直播间父分区 对应的 直播间子分区数据"""
-    log_save(0, f"║║获取 登录账户 的 直播间父分区 对应的 直播间子分区数据：{(sub_live_area_name4sub_live_area_id if room_status else '⚠️无直播间') if b_u_l_c.get_cookies() else '⚠️未登录账号'}")
+    log_save(0, f"║║获取 登录账户 的 直播间父分区 对应的 直播间子分区数据：{(sub_live_area_name4sub_live_area_id if room_status else '⚠️无直播间') if has_default_cookies else '⚠️未登录账号'}")
     # 获取 '登录用户' 的 直播状态
-    live_status = (room_info_old["liveStatus"] if room_status else None) if b_u_l_c.get_cookies() else None
+    live_status = (room_info_old.get("liveStatus") if room_status else None) if (has_default_cookies and isinstance(room_info_old, dict)) else None
     """登录用户的直播状态】0：未开播 1：直播中"""
-    log_save(0, f"║║登录账户 的 直播状态：{(('直播中' if live_status else '未开播') if room_status else '⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 直播状态：{(('直播中' if live_status else '未开播') if room_status else '⚠️无直播间') if has_default_cookies else f'⚠️未登录账号'}")
     # 登录用户的直播预约列表信息
-    reserve_list = b_a_m.get_reserve_list() if room_status and login_valid else []
+    reserve_list = b_a_m.get_reserve_list() if (b_a_m and room_status and login_valid) else []
     """获取 '登录用户' 的 直播预约列表信息"""
-    log_save(0, f"║║登录账户 的 直播预约列表信息：{(reserve_list if room_status else f'⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 直播预约列表信息：{(reserve_list if room_status else f'⚠️无直播间') if has_default_cookies else f'⚠️未登录账号'}")
     # 登录用户的直播预约字典
-    reserve_name4reserve_sid = (({str(reserve['reserve_info']['sid']): f"{reserve['reserve_info']['name']}|{datetime.fromtimestamp(reserve['reserve_info']['live_plan_start_time'])}" for reserve in reserve_list} if reserve_list else {"-1": "无直播预约"}) if room_status else {"-1": '⚠️无直播间'}) if b_u_l_c.get_cookies() else {"-1": "⚠️未登录账号"}
+    reserve_name4reserve_sid = (({str(reserve['reserve_info']['sid']): f"{reserve['reserve_info']['name']}|{datetime.fromtimestamp(reserve['reserve_info']['live_plan_start_time'])}" for reserve in reserve_list} if reserve_list else {"-1": "无直播预约"}) if room_status else {"-1": '⚠️无直播间'}) if has_default_cookies else {"-1": "⚠️未登录账号"}
     """获取 '登录用户' 的 直播预约字典"""
-    log_save(0, f"║║登录账户 的 直播预约：{(list(reserve_name4reserve_sid.values()) if room_status else f'⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
+    log_save(0, f"║║登录账户 的 直播预约：{(list(reserve_name4reserve_sid.values()) if room_status else f'⚠️无直播间') if has_default_cookies else f'⚠️未登录账号'}")
     # 设置控件前准备（获取数据）结束
     log_save(0, f"║╚{6*'═'}设置控件前准备（获取数据）{6*'═'}╝")
 
@@ -3908,8 +4095,8 @@ def script_defaults(settings):  # 设置其默认值
     widget.PathBox.roomCover.Filter = "图片(*.jpg *.jpeg *.png)"
     widget.PathBox.roomCover.StartPath = ""
 
-    widget.Button.roomCoverUpdate.Visible = False
-    widget.Button.roomCoverUpdate.Enabled = False
+    widget.Button.roomCoverUpdate.Visible = bool(room_status)
+    widget.Button.roomCoverUpdate.Enabled = bool(room_status)
     widget.Button.roomCoverUpdate.ModifiedIs = False
     widget.Button.roomCoverUpdate.Type = obs.OBS_BUTTON_DEFAULT
     widget.Button.roomCoverUpdate.Callback = lambda ps, p: button_function_update_room_cover()
@@ -3952,12 +4139,25 @@ def script_defaults(settings):  # 设置其默认值
     widget.Button.roomNewsChange.Type = obs.OBS_BUTTON_DEFAULT
     widget.Button.roomNewsChange.Callback = lambda ps, p: button_function_change_live_room_news()
 
+    current_common_area_key = (
+        json.dumps({str(area["parent_area_id"]): str(area["area_id"])}, ensure_ascii=False)
+        if area else None
+    )
+    if common_areas and current_common_area_key in common_area_id_dict_str4common_area_name_dict_str:
+        room_common_area_value = current_common_area_key
+        room_common_area_text = common_area_id_dict_str4common_area_name_dict_str[current_common_area_key]
+    elif common_areas:
+        room_common_area_value, room_common_area_text = next(iter(common_area_id_dict_str4common_area_name_dict_str.items()))
+    else:
+        room_common_area_value = "-1"
+        room_common_area_text = "无常用分区"
+
     widget.ComboBox.roomCommonAreas.Visible = bool(room_status)
     widget.ComboBox.roomCommonAreas.Enabled = bool(room_status)
     widget.ComboBox.roomCommonAreas.ModifiedIs = True
     widget.ComboBox.roomCommonAreas.Type = obs.OBS_COMBO_TYPE_LIST
-    widget.ComboBox.roomCommonAreas.Text = common_area_id_dict_str4common_area_name_dict_str[json.dumps({area["parent_area_id"]: str(area["area_id"])})] if common_areas else "无常用分区"
-    widget.ComboBox.roomCommonAreas.Value = json.dumps({area["parent_area_id"]: str(area["area_id"])}, ensure_ascii=False) if common_areas else "-1"
+    widget.ComboBox.roomCommonAreas.Text = room_common_area_text
+    widget.ComboBox.roomCommonAreas.Value = room_common_area_value
     widget.ComboBox.roomCommonAreas.DictionaryList = common_area_id_dict_str4common_area_name_dict_str
 
     widget.Button.roomCommonAreasTrue.Visible = False
@@ -4090,7 +4290,7 @@ def script_defaults(settings):  # 设置其默认值
     widget.DigitalDisplay.liveBookingsMinute.Enabled = bool(room_status)
     widget.DigitalDisplay.liveBookingsMinute.ModifiedIs = True
     widget.DigitalDisplay.liveBookingsMinute.SliderIs = True
-    widget.DigitalDisplay.liveBookingsMinute.Value = 0
+    widget.DigitalDisplay.liveBookingsMinute.Value = 5
     widget.DigitalDisplay.liveBookingsMinute.Suffix = "分"
     widget.DigitalDisplay.liveBookingsMinute.Min = 5
     widget.DigitalDisplay.liveBookingsMinute.Max = 59
@@ -4269,23 +4469,30 @@ def script_properties():  # 建立控件
         if w.ControlType == "CheckBox":
             # 添加复选框控件
             log_save(0, f"复选框控件: {w.Name} 【{w.Description}】")
-            obs.obs_properties_add_bool(props_dict[w.Props], w.Name, w.Description)
+            w.Obj = obs.obs_properties_add_bool(props_dict[w.Props], w.Name, w.Description)
         elif w.ControlType == "DigitalDisplay":
             # 添加数字控件
             log_save(0, f"数字框控件: {w.Name} 【{w.Description}】")
+            step = w.Step if w.Step else 1
             if w.SliderIs:  # 是否为数字控件添加滑动条
-                w.Obj = obs.obs_properties_add_int_slider(props_dict[w.Props], w.Name, w.Description, w.Min, w.Max, w.Step)
+                w.Obj = obs.obs_properties_add_int_slider(props_dict[w.Props], w.Name, w.Description, w.Min, w.Max, step)
             else:
-                w.Obj = obs.obs_properties_add_int(props_dict[w.Props], w.Name, w.Description, w.Min, w.Max, w.Step)
+                w.Obj = obs.obs_properties_add_int(props_dict[w.Props], w.Name, w.Description, w.Min, w.Max, step)
             obs.obs_property_int_set_suffix(w.Obj, w.Suffix)
         elif w.ControlType == "TextBox":
             # 添加文本框控件
             log_save(0, f"文本框控件: {w.Name} 【{w.Description}】")
+            if w.Type is None:
+                w.Type = obs.OBS_TEXT_INFO if w.Name in {"login_status_textBox", "room_status_textBox"} else obs.OBS_TEXT_DEFAULT
+                log_save(1, f"文本框【{w.Description}】类型未初始化，已使用默认类型恢复")
             w.Obj = obs.obs_properties_add_text(props_dict[w.Props], w.Name, w.Description, w.Type)
         elif w.ControlType == "Button":
             # 添加按钮控件
             log_save(0, f"按钮控件: {w.Name} 【{w.Description}】")
-            w.Obj = obs.obs_properties_add_button(props_dict[w.Props], w.Name, w.Description, w.Callback)
+            if w.Type is None:
+                w.Type = obs.OBS_BUTTON_DEFAULT
+            callback = w.Callback if callable(w.Callback) else (lambda ps, p: False)
+            w.Obj = obs.obs_properties_add_button(props_dict[w.Props], w.Name, w.Description, callback)
             if w.Type == obs.OBS_BUTTON_URL:  # 是否为链接跳转按钮
                 try:
                     obs.obs_property_button_set_type(w.Obj, w.Type)
@@ -4297,10 +4504,16 @@ def script_properties():  # 建立控件
         elif w.ControlType == "ComboBox":
             # 添加组合框控件
             log_save(0, f"组合框控件: {w.Name} 【{w.Description}】")
+            if w.Type is None:
+                w.Type = obs.OBS_COMBO_TYPE_EDITABLE if w.Name == "room_commonTitles_comboBox" else obs.OBS_COMBO_TYPE_LIST
+                log_save(1, f"组合框【{w.Description}】类型未初始化，已使用默认类型恢复")
             w.Obj = obs.obs_properties_add_list(props_dict[w.Props], w.Name, w.Description, w.Type, obs.OBS_COMBO_FORMAT_STRING)
         elif w.ControlType == "PathBox":
             # 添加路径对话框控件
             log_save(0, f"路径对话框控件: {w.Name} 【{w.Description}】")
+            if w.Type is None:
+                w.Type = obs.OBS_PATH_FILE
+                log_save(1, f"路径对话框【{w.Description}】类型未初始化，已使用默认类型恢复")
             w.Obj = obs.obs_properties_add_path(props_dict[w.Props], w.Name, w.Description, w.Type, w.Filter, w.StartPath)
         elif w.ControlType == "Group":
             # 分组框控件
@@ -4327,7 +4540,7 @@ def script_properties():  # 建立控件
                 props_dict[group_props_name],
             )
 
-        if w.ModifiedIs:
+        if w.ModifiedIs and w.Obj is not None:
             obs.obs_property_set_modified_callback(w.Obj, lambda ps, p, st, name=w.Name: property_modified(name))
     # 更新UI界面数据#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*#*
     update_ui_interface_data(is_script_properties=True)
@@ -4342,41 +4555,57 @@ def update_ui_interface_data(is_script_properties=False):
     更新UI界面数据
     Returns:
     """
+    settings = GlobalVariableOfData.script_settings
     for w in widget.get_sorted_controls():
+        if w.Obj is None:
+            continue
         if obs.obs_property_visible(w.Obj) != w.Visible:
             obs.obs_property_set_visible(w.Obj, w.Visible)
         if obs.obs_property_enabled(w.Obj) != w.Enabled:
             obs.obs_property_set_enabled(w.Obj, w.Enabled)
         if w.ControlType == "CheckBox":
-            if obs.obs_data_get_bool(GlobalVariableOfData.script_settings, w.Name) != w.Bool:
-                obs.obs_data_set_bool(GlobalVariableOfData.script_settings, w.Name, w.Bool)
+            if settings is not None and obs.obs_data_get_bool(settings, w.Name) != w.Bool:
+                obs.obs_data_set_bool(settings, w.Name, w.Bool)
         elif w.ControlType == "DigitalDisplay":
-            if w.Min != obs.obs_property_int_min(w.Obj) or w.Max != obs.obs_property_int_max(w.Obj) or w.Step != obs.obs_property_int_step(w.Obj):
-                obs.obs_property_int_set_limits(w.Obj, w.Min, w.Max, w.Step)
-            if obs.obs_data_get_int(GlobalVariableOfData.script_settings, w.Name) != w.Value:
-                obs.obs_data_set_int(GlobalVariableOfData.script_settings, w.Name, w.Value)
+            step = w.Step if w.Step else 1
+            if w.Min != obs.obs_property_int_min(w.Obj) or w.Max != obs.obs_property_int_max(w.Obj) or step != obs.obs_property_int_step(w.Obj):
+                obs.obs_property_int_set_limits(w.Obj, w.Min, w.Max, step)
+            if settings is not None and obs.obs_data_get_int(settings, w.Name) != w.Value:
+                obs.obs_data_set_int(settings, w.Name, w.Value)
         elif w.ControlType == "TextBox":
-            if w.Type == obs.OBS_TEXT_INFO:
+            if w.Type == obs.OBS_TEXT_INFO and w.InfoType is not None:
                 if obs.obs_property_text_info_type(w.Obj) != w.InfoType:
                     obs.obs_property_text_set_info_type(w.Obj, w.InfoType)
-            if obs.obs_data_get_string(GlobalVariableOfData.script_settings, w.Name) != w.Text:
-                obs.obs_data_set_string(GlobalVariableOfData.script_settings, w.Name, w.Text)
+            if settings is not None and obs.obs_data_get_string(settings, w.Name) != w.Text:
+                obs.obs_data_set_string(settings, w.Name, w.Text)
         elif w.ControlType == "Button":
             pass
         elif w.ControlType == "ComboBox":
-            if w.DictionaryList != {obs.obs_property_list_item_string(w.Obj, idx): obs.obs_property_list_item_name(w.Obj, idx) for idx in range(obs.obs_property_list_item_count(w.Obj))}:
+            dict_list = getattr(w, "DictionaryList", {}) or {}
+            current_items = {
+                obs.obs_property_list_item_string(w.Obj, idx): obs.obs_property_list_item_name(w.Obj, idx)
+                for idx in range(obs.obs_property_list_item_count(w.Obj))
+            }
+            if dict_list != current_items:
                 obs.obs_property_list_clear(w.Obj)
-                for common_area_id_dict_str in w.DictionaryList:
-                    obs.obs_property_list_add_string(w.Obj, w.DictionaryList[common_area_id_dict_str], common_area_id_dict_str) if common_area_id_dict_str != w.Value else obs.obs_property_list_insert_string(w.Obj, 0, w.Text, w.Value)
-            if w.Type == obs.OBS_COMBO_TYPE_EDITABLE:
-                if obs.obs_data_get_string(GlobalVariableOfData.script_settings, w.Name) != w.Text:
-                    obs.obs_data_set_string(GlobalVariableOfData.script_settings, w.Name, obs.obs_property_list_item_name(w.Obj, 0))
-            else:
-                if obs.obs_data_get_string(GlobalVariableOfData.script_settings, w.Name) != w.Value:
-                    obs.obs_data_set_string(GlobalVariableOfData.script_settings, w.Name, obs.obs_property_list_item_string(w.Obj, 0))
+                for item_key, item_label in dict_list.items():
+                    if item_key != w.Value:
+                        obs.obs_property_list_add_string(w.Obj, item_label, item_key)
+                    else:
+                        obs.obs_property_list_insert_string(w.Obj, 0, w.Text or item_label, w.Value)
+            if settings is not None:
+                item_count = obs.obs_property_list_item_count(w.Obj)
+                if w.Type == obs.OBS_COMBO_TYPE_EDITABLE:
+                    if obs.obs_data_get_string(settings, w.Name) != w.Text:
+                        first_name = obs.obs_property_list_item_name(w.Obj, 0) if item_count > 0 else w.Text
+                        obs.obs_data_set_string(settings, w.Name, first_name or "")
+                else:
+                    if obs.obs_data_get_string(settings, w.Name) != w.Value:
+                        first_val = obs.obs_property_list_item_string(w.Obj, 0) if item_count > 0 else w.Value
+                        obs.obs_data_set_string(settings, w.Name, first_val or "")
         elif w.ControlType == "PathBox":
-            if obs.obs_data_get_string(GlobalVariableOfData.script_settings, w.Name) != w.Text:
-                obs.obs_data_set_string(GlobalVariableOfData.script_settings, w.Name, w.Text)
+            if settings is not None and obs.obs_data_get_string(settings, w.Name) != w.Text:
+                obs.obs_data_set_string(settings, w.Name, w.Text)
         elif w.ControlType == "Group":
             pass
     return True
@@ -4394,7 +4623,7 @@ def button_function_login(props, prop):
     # ＝     登录      ＝
     # ＝＝＝＝＝＝＝＝＝＝＝
     uid = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'uid_comboBox')
-    if uid in ["-1"]:
+    if not uid or uid in ["-1"]:
         log_save(2, "请添加或选择一个账号登录")
         return False
     log_save(0, f"即将登录的账号：{uid}")
@@ -4403,7 +4632,11 @@ def button_function_login(props, prop):
         b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
         uid = str(uid)
         log_save(0, f"尝试登录用户: {uid}")
-        b_u_l_c.update_user(b_u_l_c.get_cookies(int(uid)))
+        user_cookies = b_u_l_c.get_cookies(int(uid))
+        if not user_cookies:
+            log_save(3, f"未找到用户 {uid} 的登录凭据，请先扫码添加账号")
+            return False
+        b_u_l_c.update_user(user_cookies)
         log_save(0, f"用户 {uid} 登录成功")
     except ValueError as e:
         log_save(3, f"参数错误: {str(e)}")
@@ -4437,12 +4670,34 @@ def button_function_update_account_list(props=None, prop=None, settings=None):
     # 设置控件前准备（获取数据） 开始
     # 创建用户配置文件实例
     b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
+    users = b_u_l_c.get_users()
+    default_uid = users[0]
+    default_cookies = b_u_l_c.get_cookies()
+    has_default_cookies = bool(default_cookies)
     # 获取 用户配置文件 中 每一个用户 导航栏用户信息 排除空值
-    user_interface_nav4uid = {uid: BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(b_u_l_c.get_cookies(int(uid))), ).get_nav_info() for uid in [x for x in b_u_l_c.get_users().values() if x]}
+    user_interface_nav4uid = {}
+    for uid in [x for x in users.values() if x]:
+        user_cookies = b_u_l_c.get_cookies(int(uid))
+        if not user_cookies:
+            user_interface_nav4uid[uid] = {}
+            continue
+        try:
+            user_interface_nav4uid[uid] = BilibiliApiMaster(
+                ssl_verification=GlobalVariableOfData.sslVerification,
+                cookie=dict2cookie(user_cookies),
+            ).get_nav_info() or {}
+        except Exception as e:
+            log_save(2, f"获取用户 {uid} 导航栏信息失败：{e}")
+            user_interface_nav4uid[uid] = {}
     # 获取 用户配置文件 中 每一个 用户 的 昵称
-    all_uname4uid = {uid: user_interface_nav4uid[uid]["uname"] for uid in user_interface_nav4uid}
+    all_uname4uid = {
+        uid: (nav_info or {}).get("uname") or f"{uid}（登录已失效）"
+        for uid, nav_info in user_interface_nav4uid.items()
+    }
+    default_nav_info = user_interface_nav4uid.get(default_uid) or {}
+    login_valid = bool(default_nav_info.get("isLogin"))
     # 获取 '登录用户' 的昵称
-    uname = all_uname4uid[b_u_l_c.get_users()[0]] if b_u_l_c.get_cookies() else None
+    uname = all_uname4uid.get(default_uid) if has_default_cookies else None
 
     # 设置控件前准备（获取数据）结束
     # 设置 分组框【账号】 可见状态
@@ -4453,20 +4708,27 @@ def button_function_update_account_list(props=None, prop=None, settings=None):
     widget.TextBox.loginStatus.Visible = True
     # 设置 只读文本框【登录状态】 可用状态
     widget.TextBox.loginStatus.Enabled = True
-    # 设置 只读文本框【登录状态】 信息类型
-    widget.TextBox.loginStatus.Type = obs.OBS_TEXT_INFO_NORMAL if b_u_l_c.get_cookies() else obs.OBS_TEXT_INFO_WARNING
+    # 保持 只读文本框【登录状态】 的文本框类型为 OBS_TEXT_INFO，信息类型写入 InfoType
+    widget.TextBox.loginStatus.Type = obs.OBS_TEXT_INFO
+    widget.TextBox.loginStatus.InfoType = (
+        obs.OBS_TEXT_INFO_NORMAL if login_valid
+        else (obs.OBS_TEXT_INFO_ERROR if has_default_cookies else obs.OBS_TEXT_INFO_WARNING)
+    )
     # 设置 只读文本框【登录状态】 内容
-    widget.TextBox.loginStatus.Text = f'{uname} 已登录' if b_u_l_c.get_cookies() else '未登录，请登录后点击【更新账号列表】'
+    widget.TextBox.loginStatus.Text = (
+        f'{uname} 已登录' if login_valid
+        else ('登录已失效，请重新扫码登录' if has_default_cookies else '未登录，请登录后点击【更新账号列表】')
+    )
     # 设置 组合框【用户】 可见状态
     widget.ComboBox.uid.Visible = True
     # 设置 组合框【用户】 可用状态
     widget.ComboBox.uid.Enabled = True
     # 设置 组合框【用户】 的数据字典
-    widget.ComboBox.uid.DictionaryList = {uid or '-1': all_uname4uid.get(uid, '添加或选择一个账号登录') for uid in b_u_l_c.get_users().values()}
+    widget.ComboBox.uid.DictionaryList = {uid or '-1': all_uname4uid.get(uid, '添加或选择一个账号登录') for uid in users.values()}
     # 设置 组合框【用户】 默认显示内容
-    widget.ComboBox.uid.Obj_string = uname if b_u_l_c.get_cookies() else '添加或选择一个账号登录'
+    widget.ComboBox.uid.Text = uname if has_default_cookies else '添加或选择一个账号登录'
     # 设置 组合框【用户】 默认显示内容 的 列表值
-    widget.ComboBox.uid.Value = b_u_l_c.get_users()[0] if b_u_l_c.get_cookies() else '-1'
+    widget.ComboBox.uid.Value = default_uid if has_default_cookies else '-1'
     # 设置 按钮【登录账号】 可见状态
     widget.Button.login.Visible = True if all_uname4uid else False
     # 设置 按钮【登录账号】 可用状态
@@ -4496,9 +4758,9 @@ def button_function_update_account_list(props=None, prop=None, settings=None):
     # 设置 按钮【恢复账户】 可用状态
     widget.Button.accountRestore.Enabled = False
     # 设置 按钮【登出账号】 可见状态
-    widget.Button.logout.Visible = True if all_uname4uid and b_u_l_c.get_cookies() else False
+    widget.Button.logout.Visible = True if all_uname4uid and has_default_cookies else False
     # 设置 按钮【登出账号】 可用状态
-    widget.Button.logout.Enabled = True if all_uname4uid and b_u_l_c.get_cookies() else False
+    widget.Button.logout.Enabled = True if all_uname4uid and has_default_cookies else False
 
     # 更新UI界面数据
     # -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
@@ -4524,9 +4786,10 @@ def button_function_update_account_list(props=None, prop=None, settings=None):
     else:
         log_save(0, f"　│││🧩 只读文本框【登录状态】 可用状态 未 发生变动")
     # 设置 只读文本框【登录状态】 信息类型
-    if obs.obs_property_text_info_type(widget.TextBox.loginStatus.Obj) != widget.TextBox.loginStatus.Type:
-        log_save(0, f"　│││✏️ 只读文本框【登录状态】 信息类型 发生变动: {textBox_type_name4textBox_type[obs.obs_property_text_info_type(widget.TextBox.loginStatus.Obj)]}➡️{textBox_type_name4textBox_type[widget.TextBox.loginStatus.Type]}")
-        obs.obs_property_text_set_info_type(widget.TextBox.loginStatus.Obj, widget.TextBox.loginStatus.Type)
+    current_info_type = obs.obs_property_text_info_type(widget.TextBox.loginStatus.Obj)
+    if current_info_type != widget.TextBox.loginStatus.InfoType:
+        log_save(0, f"　│││✏️ 只读文本框【登录状态】 信息类型 发生变动: {textBox_type_name4textBox_type.get(current_info_type, current_info_type)}➡️{textBox_type_name4textBox_type.get(widget.TextBox.loginStatus.InfoType, widget.TextBox.loginStatus.InfoType)}")
+        obs.obs_property_text_set_info_type(widget.TextBox.loginStatus.Obj, widget.TextBox.loginStatus.InfoType)
     else:
         log_save(0, f"　│││🧩 只读文本框【登录状态】 信息类型 未 发生变动")
     # 设置 只读文本框【登录状态】 文本
@@ -4569,10 +4832,11 @@ def button_function_update_account_list(props=None, prop=None, settings=None):
         # 添加 组合框【用户】 列表选项  默认值会被设置在第一位
         log_save(0, f"　│││📑  更新 组合框【用户】数据 第二步：添加 组合框【用户】 列表选项  如果有默认值，会被设置在第一位")
         for uid in widget.ComboBox.uid.DictionaryList:
-            obs.obs_property_list_add_string(widget.ComboBox.uid.Obj, widget.ComboBox.uid.DictionaryList[uid], uid) if uid != widget.ComboBox.uid.Value else obs.obs_property_list_insert_string(widget.ComboBox.uid.Obj, 0, widget.ComboBox.uid.Obj_string, widget.ComboBox.uid.Value)
+            obs.obs_property_list_add_string(widget.ComboBox.uid.Obj, widget.ComboBox.uid.DictionaryList[uid], uid) if uid != widget.ComboBox.uid.Value else obs.obs_property_list_insert_string(widget.ComboBox.uid.Obj, 0, widget.ComboBox.uid.Text, widget.ComboBox.uid.Value)
         # 设置 组合框【用户】 文本 # 先判断设置的默认值是否在字典数据中，如果不在就不会设定默认选项，如果在，就将默认值设置到第一个选项并且强制设置为显示的选项
         log_save(0, f"　│││📑 更新 组合框【用户】数据 第三步：更新 组合框【用户】 文本")
-        obs.obs_data_set_string(GlobalVariableOfData.script_settings, 'uid_comboBox', obs.obs_property_list_item_string(widget.ComboBox.uid.Obj, 0))
+        first_uid = obs.obs_property_list_item_string(widget.ComboBox.uid.Obj, 0) if obs.obs_property_list_item_count(widget.ComboBox.uid.Obj) > 0 else widget.ComboBox.uid.Value
+        obs.obs_data_set_string(GlobalVariableOfData.script_settings, 'uid_comboBox', first_uid or '-1')
     else:
         log_save(0, f"　│││🧩 组合框【用户】 列表数据 未 发生变动")
     log_save(0, f"　││└{'─'*55}")
@@ -4718,7 +4982,11 @@ def button_function_qr_add_account(props, prop):
         return button_function_show_qr_picture()
 
     # 申请登录二维码
-    url8qrkey = BilibiliApiGeneric(ssl_verification=GlobalVariableOfData.sslVerification).generate()
+    try:
+        url8qrkey = BilibiliApiGeneric(ssl_verification=GlobalVariableOfData.sslVerification).generate()
+    except Exception as e:
+        log_save(3, f"申请登录二维码失败：{e}")
+        return False
     # 获取二维码url
     url = url8qrkey['url']
     log_save(0, f"获取登录二维码链接{url}")
@@ -4732,44 +5000,69 @@ def button_function_qr_add_account(props, prop):
     # 输出二维码图形字符串
     log_save(0, f"\n\n{qr['str']}")
     log_save(0, f"字符串二维码已输出，如果乱码或者扫描不上，建议点击 按钮【显示登录二维码图片】")
+    widget.Button.qrPictureDisplay.Visible = True
+    widget.Button.qrPictureDisplay.Enabled = True
+    if widget.Button.qrPictureDisplay.Obj is not None:
+        obs.obs_property_set_visible(widget.Button.qrPictureDisplay.Obj, True)
+        obs.obs_property_set_enabled(widget.Button.qrPictureDisplay.Obj, True)
     # 获取二维码扫描登陆状态
-    GlobalVariableOfData.loginQrCodeReturn = BilibiliApiGeneric(ssl_verification=GlobalVariableOfData.sslVerification).poll(GlobalVariableOfData.loginQrCode_key)
+    try:
+        GlobalVariableOfData.loginQrCodeReturn = BilibiliApiGeneric(ssl_verification=GlobalVariableOfData.sslVerification).poll(GlobalVariableOfData.loginQrCode_key)
+    except Exception as e:
+        log_save(2, f"初始化轮询登录状态失败，将稍后重试：{e}")
+        GlobalVariableOfData.loginQrCodeReturn = {'code': 86101, 'cookies': {}}
     log_save(0, f"开始轮询登录状态")
     # 轮询登录状态
-    log_save(2, str(information4login_qr_return_code[GlobalVariableOfData.loginQrCodeReturn['code']]))
+    initial_code = GlobalVariableOfData.loginQrCodeReturn['code']
+    log_save(2, str(information4login_qr_return_code.get(initial_code, f"未知状态码({initial_code})")))
 
     def check_poll():
         """
         二维码扫描登录状态检测
         @return: cookies，超时为{}
         """
-        # 获取uid对应的cookies
-        b_u_l_c = BilibiliUserLogsIn2ConfigFile(GlobalVariableOfData.scriptsUsersConfigFilepath)
-        user_list_dict = b_u_l_c.get_users()
         code_old = GlobalVariableOfData.loginQrCodeReturn['code']
-        GlobalVariableOfData.loginQrCodeReturn = BilibiliApiGeneric(ssl_verification=GlobalVariableOfData.sslVerification).poll(GlobalVariableOfData.loginQrCode_key)
+        try:
+            GlobalVariableOfData.loginQrCodeReturn = BilibiliApiGeneric(ssl_verification=GlobalVariableOfData.sslVerification).poll(GlobalVariableOfData.loginQrCode_key)
+        except Exception as e:
+            log_save(2, f"轮询登录状态异常，稍后重试：{e}")
+            return
+        code_now = GlobalVariableOfData.loginQrCodeReturn['code']
         # 二维码扫描登陆状态改变时，输出改变后状态
-        log_save(2, str(information4login_qr_return_code[GlobalVariableOfData.loginQrCodeReturn['code']])) if code_old != GlobalVariableOfData.loginQrCodeReturn['code'] else None
-        if GlobalVariableOfData.loginQrCodeReturn['code'] == 0 or GlobalVariableOfData.loginQrCodeReturn['code'] == 86038:
-            log_save(0, "轮询结束")
-            GlobalVariableOfData.loginQRCodePillowImg = None
-            # 二维码扫描登陆状态为成功或者超时时获取cookies结束[轮询二维码扫描登陆状态]
-            cookies = GlobalVariableOfData.loginQrCodeReturn['cookies']
-            if cookies:
-                # 获取登陆账号cookies中携带的uid
-                uid = int(cookies['DedeUserID'])
-                if str(uid) in user_list_dict.values():
-                    log_save(1, "已有该用户，正在更新用户登录信息")
-                    b_u_l_c.update_user(cookies, False)
+        if code_old != code_now:
+            log_save(2, str(information4login_qr_return_code.get(code_now, f"未知状态码({code_now})")))
+        if code_now == 0 or code_now == 86038:
+            try:
+                log_save(0, "轮询结束")
+                GlobalVariableOfData.loginQRCodePillowImg = None
+                widget.Button.qrPictureDisplay.Visible = False
+                widget.Button.qrPictureDisplay.Enabled = False
+                if widget.Button.qrPictureDisplay.Obj is not None:
+                    obs.obs_property_set_visible(widget.Button.qrPictureDisplay.Obj, False)
+                    obs.obs_property_set_enabled(widget.Button.qrPictureDisplay.Obj, False)
+                # 二维码扫描登陆状态为成功或者超时时获取cookies结束[轮询二维码扫描登陆状态]
+                cookies = GlobalVariableOfData.loginQrCodeReturn['cookies']
+                if cookies:
+                    b_u_l_c = BilibiliUserLogsIn2ConfigFile(GlobalVariableOfData.scriptsUsersConfigFilepath)
+                    user_list_dict = b_u_l_c.get_users()
+                    # 获取登陆账号cookies中携带的uid
+                    uid = int(cookies['DedeUserID'])
+                    if str(uid) in user_list_dict.values():
+                        log_save(0, "已有该用户，正在更新用户登录信息")
+                        b_u_l_c.update_user(cookies, False)
+                        log_save(0, "更新用户登录信息成功，请点击按钮【更新账号列表】或【登录账号】")
+                    else:
+                        b_u_l_c.add_user(cookies)
+                        log_save(0, "添加用户成功")
+                        # 请点击按钮【更新账号列表】，更新用户列表
+                        log_save(0, "请点击按钮【更新账号列表】，更新用户列表")
                 else:
-                    b_u_l_c.add_user(cookies)
-                    log_save(0, "添加用户成功")
-                    # 请点击按钮【更新账号列表】，更新用户列表
-                    log_save(0, "请点击按钮【更新账号列表】，更新用户列表")
-            else:
-                log_save(0, "添加用户失败")
-            # 结束计时器
-            obs.remove_current_callback()
+                    log_save(0, "添加用户失败")
+            except Exception as e:
+                log_save(3, f"保存扫码登录信息失败：{e}")
+            finally:
+                # 结束计时器
+                obs.remove_current_callback()
 
     # 开始计时器
     obs.timer_add(check_poll, 1000)
@@ -4798,7 +5091,7 @@ def button_function_del_user(props, prop):
     Returns:
     """
     uid = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'uid_comboBox')
-    if uid in ["-1"]:
+    if not uid or uid in ["-1"]:
         log_save(3, "请选择一个账号")
         return False
     # ＝＝＝＝＝＝＝＝＝＝＝
@@ -4850,7 +5143,7 @@ def button_function_logout(props, prop):
     Returns:
     """
     uid = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'uid_comboBox')
-    if uid in ["-1"]:
+    if not uid or uid in ["-1"]:
         log_save(3, "未登陆账号")
         return False
     # ＝＝＝＝＝＝＝＝＝＝＝＝
@@ -4876,8 +5169,12 @@ def button_function_opened_room(props, prop):
     """创建直播间"""
     # 创建用户配置文件实例
     b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
+    cookies = b_u_l_c.get_cookies()
+    if not cookies:
+        log_save(3, "未登录账号，无法开通直播间")
+        return False
     # 开通直播间
-    create_live_room_return = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(b_u_l_c.get_cookies())).create_live_room()
+    create_live_room_return = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(cookies)).create_live_room()
     log_save(0, f"开通直播间返回值: {create_live_room_return}")
     # 处理API响应
     code = create_live_room_return.get("code", -1)
@@ -4887,10 +5184,14 @@ def button_function_opened_room(props, prop):
         room_id = create_live_room_return.get("data", {}).get("roomID", "")
         if not room_id:
             log_save(0, "API返回了空房间号")
-        log_save(0, room_id)
+        log_save(0, str(room_id))
+        script_defaults(GlobalVariableOfData.script_settings)
+        update_ui_interface_data()
     elif code == 1531193016:
         # 已经创建过直播间
         log_save(0, "已经创建过直播间")
+        script_defaults(GlobalVariableOfData.script_settings)
+        update_ui_interface_data()
     else:
         # 其他错误
         log_save(0, f"开通直播间失败: {message} (代码: {code})")
@@ -4943,6 +5244,9 @@ def button_function_check_room_cover(props, prop):
     log_save(0, f"")
 
     # # 获取'默认账户'直播间的基础信息
+    if not room_cover_url:
+        log_save(2, "未获取到直播间封面链接")
+        return False
     room_cover_pillow_img = url2pillow_image(room_cover_url, GlobalVariableOfData.sslVerification)
     if room_cover_pillow_img:
         log_save(0, f"显示16:9封面，格式: {room_cover_pillow_img.format}，尺寸: {room_cover_pillow_img.size}")
@@ -4950,7 +5254,7 @@ def button_function_check_room_cover(props, prop):
         room_cover_pillow_img0403 = pil_image2central_proportion_cutting(room_cover_pillow_img, 4 / 3)
         log_save(0, f"展示4:3图片")
         room_cover_pillow_img0403.show()
-    pass
+    return True
 
 
 def button_function_update_room_cover():
@@ -4959,13 +5263,22 @@ def button_function_update_room_cover():
     widget.PathBox.roomCover.Text = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'room_cover_fileDialogBox')
     log_save(0, f"获得图片文件：{widget.PathBox.roomCover.Text}")
     if widget.PathBox.roomCover.Text:
+        if not os.path.isfile(widget.PathBox.roomCover.Text):
+            log_save(3, f"封面图片文件不存在：{widget.PathBox.roomCover.Text}")
+            return False
+        # 创建用户配置文件实例
+        b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
+        cookies = b_u_l_c.get_cookies()
+        if not cookies:
+            log_save(3, "未登录账号，无法上传直播间封面")
+            return False
         pil_image = Image.open(widget.PathBox.roomCover.Text)
         log_save(0, f"图片文件PIL_Image实例化，当前文件大小(宽X高)：{pil_image.size}")
         pil_image1609 = pil_image2central_proportion_cutting(pil_image, 16 / 9)
         pil_image1609_w, pil_image1609_h = pil_image1609.size
         log_save(0, f"图片16:9裁切后大小(宽X高)：{pil_image1609.size}")
-        pil_image1609zooming_width1020 = pil_image1609 if pil_image1609_w < 1020 else pil_image2zooming(pil_image1609, 4, target_width=1020)
-        log_save(0, f"限制宽<1020，进行缩放，缩放后大小：{pil_image1609zooming_width1020.size}")
+        pil_image1609zooming_width1020 = pil_image1609 if pil_image1609_w <= 1020 else pil_image2zooming(pil_image1609, 4, target_width=1020)
+        log_save(0, f"限制宽<=1020，进行缩放，缩放后大小：{pil_image1609zooming_width1020.size}")
         pil_image1609 = pil_image2central_proportion_cutting(pil_image1609zooming_width1020, 16 / 9)
         log_save(0, f"缩放后图片16:9裁切后大小(宽X高)：{pil_image1609.size}")
         pil_image0403 = pil_image2central_proportion_cutting(pil_image1609zooming_width1020, 4 / 3)
@@ -4973,13 +5286,11 @@ def button_function_update_room_cover():
 
         log_save(0, f"图片二进制化")
         pil_image1609zooming_width1020_binary = pil_image2binary(pil_image1609zooming_width1020, img_format="JPEG", compress_level=0)
-        # 创建用户配置文件实例
-        b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
-        b_a_c_authentication = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(b_u_l_c.get_cookies()))
+        b_a_c_authentication = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(cookies))
         # 上传封面图片返回
         upload_cover_return = b_a_c_authentication.upload_cover(pil_image1609zooming_width1020_binary)
         log_save(0, f"上传封面返回：{upload_cover_return}")
-        if upload_cover_return["code"] == 0:
+        if upload_cover_return.get("code") == 0:
             log_save(0, f"展示4:3图片")
             pil_image0403.show()
             log_save(0, f"展示16:9图片")
@@ -4989,14 +5300,14 @@ def button_function_update_room_cover():
             cover_url = upload_cover_return['data']['location']
             log_save(0, f"获得封面链接：{cover_url}")
             update_cover_return = b_a_c_authentication.update_cover(cover_url)
-            log_save(0, f"更改封面返回：{upload_cover_return}")
-            if update_cover_return["code"] == 0:
+            log_save(0, f"更改封面返回：{update_cover_return}")
+            if update_cover_return.get("code") == 0:
                 log_save(0, f"更改封面成功")
             else:
-                log_save(3, f"更改封面失败：{update_cover_return['message']}")
+                log_save(3, f"更改封面失败：{update_cover_return.get('message', update_cover_return)}")
                 return False
         else:
-            log_save(3, f"上传封面失败：{upload_cover_return['message']}")
+            log_save(3, f"上传封面失败：{upload_cover_return.get('message', upload_cover_return)}")
             return False
     else:
         log_save(2, "未获取到图片")
@@ -5087,10 +5398,14 @@ def button_function_change_live_room_title():
     live_room_title_textbox_string = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'room_title_textBox')
     log_save(0, f"获取 普通文本框【直播间标题】 当前 文本：{live_room_title_textbox_string}")
     # 更新直播间标题
+    cookies = b_u_l_c.get_cookies()
+    if not cookies or not room_status:
+        log_save(3, "未登录账号或未开通直播间，无法更改直播间标题")
+        return False
     if room_title == live_room_title_textbox_string:
         log_save(0, f"直播间标题未更改")
         return False
-    turn_title_return = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(b_u_l_c.get_cookies())).change_room_title(
+    turn_title_return = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(cookies)).change_room_title(
         live_room_title_textbox_string)
     log_save(0, f"更改直播间标题返回消息：{turn_title_return}")
     if turn_title_return['code'] == 0:
@@ -5209,8 +5524,9 @@ def button_function_change_live_room_title():
         for number in widget.ComboBox.roomCommonTitles.DictionaryList:
             obs.obs_property_list_add_string(widget.ComboBox.roomCommonTitles.Obj, widget.ComboBox.roomCommonTitles.DictionaryList[number], number) if number != widget.ComboBox.roomCommonTitles.Value else obs.obs_property_list_insert_string(widget.ComboBox.roomCommonTitles.Obj, 0, widget.ComboBox.roomCommonTitles.Text, widget.ComboBox.roomCommonTitles.Value)
         # 设置 可编辑组合框【常用标题】 文本 # 先判断设置的默认值是否在字典数据中，如果不在就不会设定默认选项，如果在，就将默认值设置到第一个选项并且强制设置为显示的选项
-        log_save(0, f"　│││更新 可编辑组合框【常用标题】数据 第三步：更新 可编辑组合框【常用标题】 显示文本：{obs.obs_property_list_item_name(widget.ComboBox.roomCommonTitles.Obj, 0)}")
-        obs.obs_data_set_string(GlobalVariableOfData.script_settings, 'room_commonTitles_comboBox', obs.obs_property_list_item_name(widget.ComboBox.roomCommonTitles.Obj, 0))
+        first_title_name = obs.obs_property_list_item_name(widget.ComboBox.roomCommonTitles.Obj, 0) if obs.obs_property_list_item_count(widget.ComboBox.roomCommonTitles.Obj) > 0 else widget.ComboBox.roomCommonTitles.Text
+        log_save(0, f"　│││更新 可编辑组合框【常用标题】数据 第三步：更新 可编辑组合框【常用标题】 显示文本：{first_title_name}")
+        obs.obs_data_set_string(GlobalVariableOfData.script_settings, 'room_commonTitles_comboBox', first_title_name or "")
     else:
         log_save(0, f"　│││🧩 可编辑组合框【常用标题】列表数据 未 发生变动")
     log_save(0, f"　││└{'─'*55}")
@@ -5303,6 +5619,9 @@ def button_function_change_live_room_news():
     # 获取 '默认账户' cookie
     b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
     cookies = b_u_l_c.get_cookies()
+    if not cookies or not room_status:
+        log_save(3, "未登录账号或未开通直播间，无法更改直播间公告")
+        return False
     turn_news_return = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(cookies), ).change_room_news(
         live_room_news_textbox_string)
     log_save(0, f'更改直播间公告返回消息：{turn_news_return}')
@@ -5409,7 +5728,7 @@ def button_function_true_live_room_area():
     # #获取 组合框【常用分区】 当前选项的值
     room_common_areas_combobox_value = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'room_commonAreas_comboBox')
     log_save(0, f"获取 组合框【常用分区】 当前选项的值: {room_common_areas_combobox_value}")
-    if room_common_areas_combobox_value == "-1":
+    if not room_common_areas_combobox_value or room_common_areas_combobox_value == "-1":
         log_save(0, f"无常用分区")
         return False
     room_common_parent_area_id = list(json.loads(room_common_areas_combobox_value).keys())[0]
@@ -5429,7 +5748,7 @@ def button_function_start_parent_area():
     # #获取 组合框【一级分区】 当前选项的值
     parent_live_area_combobox_value = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'room_parentArea_comboBox')
     log_save(0, f"获取 组合框【一级分区】 当前选项的值: {parent_live_area_combobox_value}")
-    if parent_live_area_combobox_value in ["-1"]:
+    if not parent_live_area_combobox_value or parent_live_area_combobox_value in ["-1"]:
         log_save(2, "请选择一级分区")
         return False
 
@@ -5438,7 +5757,14 @@ def button_function_start_parent_area():
     # 获取B站直播分区信息
     area_obj_list = BilibiliApiGeneric(ssl_verification=GlobalVariableOfData.sslVerification).get_area_obj_list()
     # 获取 组合框【二级分区】 数据字典
-    sub_live_area_name4sub_live_area_id = {str(subAreaObj["id"]): subAreaObj["name"] for subAreaObj in [AreaObj["list"] for AreaObj in area_obj_list["data"] if str(parent_live_area_combobox_value) == str(AreaObj["id"])][0]}
+    matched_sub_list = next(
+        (AreaObj.get("list") or [] for AreaObj in (area_obj_list.get("data") or []) if str(parent_live_area_combobox_value) == str(AreaObj.get("id"))),
+        [],
+    )
+    if not matched_sub_list:
+        log_save(2, f"未找到一级分区 {parent_live_area_combobox_value} 对应的二级分区")
+        return False
+    sub_live_area_name4sub_live_area_id = {str(subAreaObj["id"]): subAreaObj["name"] for subAreaObj in matched_sub_list}
     log_save(0,  f"获取 当前父分区对应的子分区数据{sub_live_area_name4sub_live_area_id}")
     #  设置 临时 组合框【二级分区】 数据字典
     widget.ComboBox.roomSubArea.DictionaryList = sub_live_area_name4sub_live_area_id
@@ -5507,6 +5833,12 @@ def button_function_start_sub_area():
 
     # #获取 组合框【二级分区】 当前选项的值
     sub_live_area_combobox_value = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'room_subArea_comboBox')
+    if not b_u_l_c.get_cookies() or not room_status or not area:
+        log_save(3, "未登录账号或未开通直播间，无法更改直播分区")
+        return False
+    if not sub_live_area_combobox_value or sub_live_area_combobox_value == "-1":
+        log_save(2, "请选择二级分区")
+        return False
     if sub_live_area_combobox_value == str(area["area_id"]):
         log_save(0, "分区未变化")
         return False
@@ -5557,7 +5889,7 @@ def button_function_start_sub_area():
     """获取 '登录用户' 直播间 常用分区信息】[{"id": "255", "name": "明日方舟", "parent_id": "3", "parent_name": "手游",}, ]"""
     log_save(0, f"║║登录账户 的 常用分区信息：{(common_areas if room_status else f'⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
     # 获取 '登录用户' 常用直播间分区
-    common_area_id_dict_str4common_area_name_dict_str = (({json.dumps({area['parent_id']: area['id']}, ensure_ascii=False): json.dumps({area['parent_name']: area['name']}, ensure_ascii=False) for area in common_areas} if common_areas else {"-1": "无常用分区"}) if room_status else {"-1": '⚠️无直播间'}) if b_u_l_c.get_cookies() else {"-1": "⚠️未登录账号"}
+    common_area_id_dict_str4common_area_name_dict_str = (({json.dumps({str(item['parent_id']): str(item['id'])}, ensure_ascii=False): json.dumps({item['parent_name']: item['name']}, ensure_ascii=False) for item in common_areas} if common_areas else {"-1": "无常用分区"}) if room_status else {"-1": '⚠️无直播间'}) if b_u_l_c.get_cookies() else {"-1": "⚠️未登录账号"}
     """登录用户的常用直播间分区字典】{'{parent_id: id}': '{parent_name: name}', }"""
     log_save(0, f"║║登录账户 的 常用直播间分区：{(common_area_id_dict_str4common_area_name_dict_str.values() if room_status else f'⚠️无直播间') if b_u_l_c.get_cookies() else f'⚠️未登录账号'}")
     # 获取 B站直播分区信息
@@ -5569,7 +5901,15 @@ def button_function_start_sub_area():
     """直播间父分区数据"""
     log_save(0, f"║║获取 直播间父分区数据：{(parent_live_area_name4parent_live_area_id if room_status else '⚠️无直播间') if b_u_l_c.get_cookies() else '⚠️未登录账号'}")
     # 获取 登录账户 的 直播间父分区 对应的 直播间子分区数据
-    sub_live_area_name4sub_live_area_id = (({str(subAreaObj["id"]): subAreaObj["name"] for subAreaObj in [AreaObj["list"] for AreaObj in area_obj_list["data"] if str(area["parent_area_id"]) == str(AreaObj["id"])][0]} if area else {"-1": "请选择一级分区"}) if room_status else {"-1": '⚠️无直播间'}) if b_u_l_c.get_cookies() else {"-1": "⚠️未登录账号"}
+    matched_sub_areas = (
+        next(
+            (AreaObj.get("list") or [] for AreaObj in (area_obj_list.get("data") or []) if str(area["parent_area_id"]) == str(AreaObj.get("id"))),
+            [],
+        )
+        if (area and area_obj_list)
+        else []
+    )
+    sub_live_area_name4sub_live_area_id = (({str(subAreaObj["id"]): subAreaObj["name"] for subAreaObj in matched_sub_areas} if matched_sub_areas else {"-1": "请选择一级分区"}) if room_status else {"-1": '⚠️无直播间'}) if b_u_l_c.get_cookies() else {"-1": "⚠️未登录账号"}
     """登录账户 的 直播间父分区 对应的 直播间子分区数据"""
     log_save(0, f"║║获取 登录账户 的 直播间父分区 对应的 直播间子分区数据：{(sub_live_area_name4sub_live_area_id if room_status else '⚠️无直播间') if b_u_l_c.get_cookies() else '⚠️未登录账号'}")
     log_save(0, f"║╚{6*'═'}设置控件前准备（获取数据）{6*'═'}╝")
@@ -5590,11 +5930,23 @@ def button_function_start_sub_area():
     # 设置 组合框【常用分区】 的数据字典
     widget.ComboBox.roomCommonAreas.DictionaryList = common_area_id_dict_str4common_area_name_dict_str
     log_save(0, f"║║║设置 组合框【常用分区】 数据字典：{str(widget.ComboBox.roomCommonAreas.DictionaryList)}")
+    current_common_area_key = (
+        json.dumps({str(area["parent_area_id"]): str(area["area_id"])}, ensure_ascii=False)
+        if area else None
+    )
+    if common_areas and current_common_area_key in common_area_id_dict_str4common_area_name_dict_str:
+        room_common_area_value = current_common_area_key
+        room_common_area_text = common_area_id_dict_str4common_area_name_dict_str[current_common_area_key]
+    elif common_areas:
+        room_common_area_value, room_common_area_text = next(iter(common_area_id_dict_str4common_area_name_dict_str.items()))
+    else:
+        room_common_area_value = "-1"
+        room_common_area_text = "无常用分区"
     # 设置 组合框【常用分区】 默认显示内容
-    widget.ComboBox.roomCommonAreas.Text = common_area_id_dict_str4common_area_name_dict_str[json.dumps({area["parent_area_id"]: str(area["area_id"])})] if common_areas else "无常用分区"
+    widget.ComboBox.roomCommonAreas.Text = room_common_area_text
     log_save(0, f"║║║设置 组合框【常用分区】 默认显示内容：{str(widget.ComboBox.roomCommonAreas.Text)}")
     # 设置 组合框【常用分区】 默认显示内容 的 列表值
-    widget.ComboBox.roomCommonAreas.Value = json.dumps({area["parent_area_id"]: str(area["area_id"])}, ensure_ascii=False) if common_areas else "-1"
+    widget.ComboBox.roomCommonAreas.Value = room_common_area_value
     log_save(0, f"║║║设置 组合框【常用分区】 默认显示内容 的 列表值：{str(widget.ComboBox.roomCommonAreas.Value)}")
 
     # 设置 组合框【一级分区】 可见状态
@@ -5617,8 +5969,8 @@ def button_function_start_sub_area():
     widget.ComboBox.roomSubArea.Visible = bool(room_status)
     log_save(0, f"║║║设置 组合框【二级分区】 可见状态：{str(widget.ComboBox.roomSubArea.Visible)}")
     # 设置 组合框【二级分区】 可用状态
-    widget.ComboBox.roomSubArea.Obj_enabled = bool(room_status)
-    log_save(0, f"║║║设置 组合框【二级分区】 可用状态：{str(widget.ComboBox.roomSubArea.Obj_enabled)}")
+    widget.ComboBox.roomSubArea.Enabled = bool(room_status)
+    log_save(0, f"║║║设置 组合框【二级分区】 可用状态：{str(widget.ComboBox.roomSubArea.Enabled)}")
     # 设置 组合框【二级分区】 数据字典
     widget.ComboBox.roomSubArea.DictionaryList = sub_live_area_name4sub_live_area_id
     log_save(0, f"║║║设置 组合框【二级分区】 数据字典：{str(widget.ComboBox.roomSubArea.DictionaryList)}")
@@ -5713,9 +6065,9 @@ def button_function_start_sub_area():
     else:
         log_save(0, f"　│││🧩 组合框【二级分区】 可见状态 未 发生变动")
     # 设置 组合框【二级分区】 可用状态
-    if obs.obs_property_enabled(widget.ComboBox.roomSubArea.Obj) != widget.ComboBox.roomSubArea.Obj_enabled:
-        log_save(0, f"　│││✏️ 组合框【二级分区】 可用状态 发生变动: {obs.obs_property_enabled(widget.ComboBox.roomSubArea.Obj)}➡️{widget.ComboBox.roomSubArea.Obj_enabled}")
-        obs.obs_property_set_enabled(widget.ComboBox.roomSubArea.Obj, widget.ComboBox.roomSubArea.Obj_enabled)
+    if obs.obs_property_enabled(widget.ComboBox.roomSubArea.Obj) != widget.ComboBox.roomSubArea.Enabled:
+        log_save(0, f"　│││✏️ 组合框【二级分区】 可用状态 发生变动: {obs.obs_property_enabled(widget.ComboBox.roomSubArea.Obj)}➡️{widget.ComboBox.roomSubArea.Enabled}")
+        obs.obs_property_set_enabled(widget.ComboBox.roomSubArea.Obj, widget.ComboBox.roomSubArea.Enabled)
     else:
         log_save(0, f"　│││🧩 组合框【二级分区】 可用状态 未 发生变动")
     # 判断 组合框【二级分区】字典数据 和 当前数据是否有变化
@@ -5771,13 +6123,20 @@ def button_function_start_live():
     button_function_start_sub_area()
     # 获取默认账户
     b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
+    cookies = b_u_l_c.get_cookies()
+    if not cookies:
+        log_save(3, "未登录账号，无法开始直播")
+        return False
     # 获取二级分区id
     sub_live_area_combobox_value = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'room_subArea_comboBox')
+    if not sub_live_area_combobox_value or sub_live_area_combobox_value == "-1" or not str(sub_live_area_combobox_value).isdigit():
+        log_save(3, f"无效的二级分区ID：【{sub_live_area_combobox_value}】，请先选择直播分区")
+        return False
     log_save(0, f"在【{sub_live_area_combobox_value}】分区 开播")
     # 获取开播平台
-    live_streaming_platform = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'live_streaming_platform_comboBox')
+    live_streaming_platform = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'live_streaming_platform_comboBox') or "pc_link"
     log_save(0, f"使用【{live_streaming_platform}】平台 开播")
-    start_live = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(b_u_l_c.get_cookies())).start_live(int(sub_live_area_combobox_value), live_streaming_platform)
+    start_live = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(cookies)).start_live(int(sub_live_area_combobox_value), live_streaming_platform)
     log_save(0, f"开播返回：{start_live}")
     if start_live["code"] == 0:
         log_save(0, f"开播成功。")
@@ -5799,67 +6158,70 @@ def button_function_start_live():
 
     # 获取当前流服务
     streaming_service = obs.obs_frontend_get_streaming_service()
-    # 获取当前流服务设置
-    streaming_service_settings = obs.obs_service_get_settings(streaming_service)
-    currently_service_string = obs.obs_data_get_string(streaming_service_settings, "service")
-    log_save(0, f"目前obs的推流服务：【{currently_service_string}】")
-    currently_rtmp_server = obs.obs_data_get_string(streaming_service_settings, "server")
-    log_save(0, f"目前obs的rtmp推流地址：【{currently_rtmp_server}】")
-    currently_rtmp_push_code = obs.obs_data_get_string(streaming_service_settings, "key")
-    log_save(0, f"目前obs的rtmp推流码：【{currently_rtmp_push_code}】")
-    log_save(0, f"obs推流状态：{obs.obs_frontend_streaming_active()}")
-    if currently_rtmp_push_code == rtmp_push_code and currently_rtmp_server == rtmp_server and currently_service_string == "Bilibili Live - RTMP | 哔哩哔哩直播 - RTMP" :
-        log_save(0, f"推流信息未发生变化")
-        if obs.obs_frontend_streaming_active():
-            log_save(0, f"正处于推流状态中。。。")
-            pass
-        else:
-            log_save(0, f"直接开始推流")
-            obs.obs_frontend_streaming_start()
+    if streaming_service is None:
+        log_save(2, "未获取到 OBS 推流服务，已跳过自动写入推流地址与推流码")
     else:
-        log_save(0, f"推流信息发生变化")
-        # 写入推流服务
-        obs.obs_data_set_string(streaming_service_settings, "service", "Bilibili Live - RTMP | 哔哩哔哩直播 - RTMP")
-        log_save(0, f"向obs写入推流服务：【Bilibili Live - RTMP | 哔哩哔哩直播 - RTMP】")
-        # 写入推流地址
-        obs.obs_data_set_string(streaming_service_settings, "server", rtmp_server)
-        log_save(0, f"向obs写入推流地址：【{rtmp_server}】")
-        # 写入rtmp推流码
-        obs.obs_data_set_string(streaming_service_settings, "key", rtmp_push_code)
-        log_save(0, f"向obs写入rtmp推流码：【{rtmp_push_code}】")
-        # 应用更新
-        obs.obs_service_update(streaming_service, streaming_service_settings)
-        # 检查是否需要重启推流
-        if obs.obs_frontend_streaming_active():
-            log_save(0, f"由于：正处于推流状态中】➡️开始重启推流")
-            # 停止推流
-            log_save(0, f"重启推流第一步：停止推流")
-            obs.obs_frontend_streaming_stop()
-
-            # 设置定时器稍后重启
-            def restart_streaming():
-                """重启推流"""
-                if not obs.obs_frontend_streaming_active():
-                    log_save(0, f"重启推流第三步：开始推流")
-                    obs.obs_frontend_streaming_start()
-                    log_save(0, f"重启推流第4️⃣步：关闭重启推流的计时器")
-                    obs.remove_current_callback()
-
-            log_save(0, f"重启推流第二步：开启重启推流的计时器，3s间隔")
-            obs.timer_add(restart_streaming, 3000)
+        # 获取当前流服务设置
+        streaming_service_settings = obs.obs_service_get_settings(streaming_service)
+        currently_service_string = obs.obs_data_get_string(streaming_service_settings, "service")
+        log_save(0, f"目前obs的推流服务：【{currently_service_string}】")
+        currently_rtmp_server = obs.obs_data_get_string(streaming_service_settings, "server")
+        log_save(0, f"目前obs的rtmp推流地址：【{currently_rtmp_server}】")
+        currently_rtmp_push_code = obs.obs_data_get_string(streaming_service_settings, "key")
+        log_save(0, f"目前obs的rtmp推流码：【{currently_rtmp_push_code}】")
+        log_save(0, f"obs推流状态：{obs.obs_frontend_streaming_active()}")
+        if currently_rtmp_push_code == rtmp_push_code and currently_rtmp_server == rtmp_server and currently_service_string == "Bilibili Live - RTMP | 哔哩哔哩直播 - RTMP" :
+            log_save(0, f"推流信息未发生变化")
+            if obs.obs_frontend_streaming_active():
+                log_save(0, f"正处于推流状态中。。。")
+                pass
+            else:
+                log_save(0, f"直接开始推流")
+                obs.obs_frontend_streaming_start()
         else:
-            log_save(0, f"由于：当前并未正在推流】➡️直接开始推流")
-            obs.obs_frontend_streaming_start()
-    currently_service_string = obs.obs_data_get_string(streaming_service_settings, "service")
-    log_save(0, f"目前obs的推流服务：【{currently_service_string}】")
-    currently_rtmp_server = obs.obs_data_get_string(streaming_service_settings, "server")
-    log_save(0, f"目前obs的rtmp推流地址：【{currently_rtmp_server}】")
-    currently_rtmp_push_code = obs.obs_data_get_string(streaming_service_settings, "key")
-    log_save(0, f"目前obs的rtmp推流码：【{currently_rtmp_push_code}】")
-    # 释放流服务设置
-    obs.obs_data_release(streaming_service_settings)
-    # 保存到配置文件
-    obs.obs_frontend_save_streaming_service()
+            log_save(0, f"推流信息发生变化")
+            # 写入推流服务
+            obs.obs_data_set_string(streaming_service_settings, "service", "Bilibili Live - RTMP | 哔哩哔哩直播 - RTMP")
+            log_save(0, f"向obs写入推流服务：【Bilibili Live - RTMP | 哔哩哔哩直播 - RTMP】")
+            # 写入推流地址
+            obs.obs_data_set_string(streaming_service_settings, "server", rtmp_server)
+            log_save(0, f"向obs写入推流地址：【{rtmp_server}】")
+            # 写入rtmp推流码
+            obs.obs_data_set_string(streaming_service_settings, "key", rtmp_push_code)
+            log_save(0, f"向obs写入rtmp推流码：【{rtmp_push_code}】")
+            # 应用更新
+            obs.obs_service_update(streaming_service, streaming_service_settings)
+            # 检查是否需要重启推流
+            if obs.obs_frontend_streaming_active():
+                log_save(0, f"由于：正处于推流状态中】➡️开始重启推流")
+                # 停止推流
+                log_save(0, f"重启推流第一步：停止推流")
+                obs.obs_frontend_streaming_stop()
+
+                # 设置定时器稍后重启
+                def restart_streaming():
+                    """重启推流"""
+                    if not obs.obs_frontend_streaming_active():
+                        log_save(0, f"重启推流第三步：开始推流")
+                        obs.obs_frontend_streaming_start()
+                        log_save(0, f"重启推流第4️⃣步：关闭重启推流的计时器")
+                        obs.remove_current_callback()
+
+                log_save(0, f"重启推流第二步：开启重启推流的计时器，3s间隔")
+                obs.timer_add(restart_streaming, 3000)
+            else:
+                log_save(0, f"由于：当前并未正在推流】➡️直接开始推流")
+                obs.obs_frontend_streaming_start()
+        currently_service_string = obs.obs_data_get_string(streaming_service_settings, "service")
+        log_save(0, f"目前obs的推流服务：【{currently_service_string}】")
+        currently_rtmp_server = obs.obs_data_get_string(streaming_service_settings, "server")
+        log_save(0, f"目前obs的rtmp推流地址：【{currently_rtmp_server}】")
+        currently_rtmp_push_code = obs.obs_data_get_string(streaming_service_settings, "key")
+        log_save(0, f"目前obs的rtmp推流码：【{currently_rtmp_push_code}】")
+        # 释放流服务设置
+        obs.obs_data_release(streaming_service_settings)
+        # 保存到配置文件
+        obs.obs_frontend_save_streaming_service()
 
     # 调整控件数据
     log_save(0, f"")
@@ -5902,7 +6264,7 @@ def button_function_start_live():
 
     # 设置 组合框【直播平台】 可见状态
     widget.ComboBox.liveStreamingPlatform.Visible = bool(room_status)
-    log_save(0, f"║║║设置 组合框【直播平台】 可见状态：{str(widget.Button.bliveWebJump.Visible)}")
+    log_save(0, f"║║║设置 组合框【直播平台】 可见状态：{str(widget.ComboBox.liveStreamingPlatform.Visible)}")
     # 设置 组合框【直播平台】 可用状态
     widget.ComboBox.liveStreamingPlatform.Enabled = True if ((not live_status) and room_status) else False
     log_save(0, f"║║║设置 组合框【直播平台】 可用状态：{str(widget.ComboBox.liveStreamingPlatform.Enabled)}")
@@ -5941,8 +6303,8 @@ def button_function_start_live():
     widget.Button.liveRtmpCodeUpdate.Visible = True if (live_status and room_status) else False
     log_save(0, f"║║║设置 按钮【更新推流码并复制】 可见状态：{str(widget.Button.liveRtmpCodeUpdate.Visible)}")
     # 设置 按钮【更新推流码并复制】 可用状态
-    widget.Button.liveRtmpCodeUpdate.Obj_enabled = True if (live_status and room_status) else False
-    log_save(0, f"║║║设置 按钮【更新推流码并复制】 可用状态：{str(widget.Button.liveRtmpCodeUpdate.Obj_enabled)}")
+    widget.Button.liveRtmpCodeUpdate.Enabled = True if (live_status and room_status) else False
+    log_save(0, f"║║║设置 按钮【更新推流码并复制】 可用状态：{str(widget.Button.liveRtmpCodeUpdate.Enabled)}")
 
     # 设置 按钮【结束直播】 可见状态
     widget.Button.liveStop.Visible = True if (live_status and room_status) else False
@@ -5958,6 +6320,9 @@ def button_function_start_live():
     log_save(0, f"╚{25 * '═'}调整控件数据{25 * '═'}╝")
     log_save(0, f"")
 
+    # 如果尚未构建 OBS 面板控件（例如推流结束事件直接触发停播），跳过界面刷新
+    if widget.Group.live.Obj is None:
+        return True
 
     # 分组框+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     # ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -6088,9 +6453,9 @@ def button_function_start_live():
     else:
         log_save(0, f"　│││🧩 按钮【更新推流码并复制】 可见状态 未 发生变动")
     # 设置 按钮【更新推流码并复制】 可用状态
-    if obs.obs_property_enabled(widget.Button.liveRtmpCodeUpdate.Obj) != widget.Button.liveRtmpCodeUpdate.Obj_enabled:
-        log_save(0, f"　│││✏️ 按钮【更新推流码并复制】 可用状态 发生变动: {obs.obs_property_enabled(widget.Button.liveRtmpCodeUpdate.Obj)}➡️{widget.Button.liveRtmpCodeUpdate.Obj_enabled}")
-        obs.obs_property_set_enabled(widget.Button.liveRtmpCodeUpdate.Obj, widget.Button.liveRtmpCodeUpdate.Obj_enabled)
+    if obs.obs_property_enabled(widget.Button.liveRtmpCodeUpdate.Obj) != widget.Button.liveRtmpCodeUpdate.Enabled:
+        log_save(0, f"　│││✏️ 按钮【更新推流码并复制】 可用状态 发生变动: {obs.obs_property_enabled(widget.Button.liveRtmpCodeUpdate.Obj)}➡️{widget.Button.liveRtmpCodeUpdate.Enabled}")
+        obs.obs_property_set_enabled(widget.Button.liveRtmpCodeUpdate.Obj, widget.Button.liveRtmpCodeUpdate.Enabled)
     else:
         log_save(0, f"　│││🧩 按钮【更新推流码并复制】 可用状态 未 发生变动")
     log_save(0, f"　││└{'─'*55}")
@@ -6125,15 +6490,20 @@ def button_function_rtmp_address_copy(props, prop):
     """
     # 获取默认账户
     b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
-    stream_addr = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(b_u_l_c.get_cookies())).get_live_stream_info()
+    cookies = b_u_l_c.get_cookies()
+    if not cookies:
+        log_save(3, "未登录账号，无法获取直播服务器")
+        return False
+    stream_addr = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(cookies)).get_live_stream_info()
     log_save(0, f"获取直播服务器返回：{stream_addr}")
-    if stream_addr["code"] == 0:
+    if stream_addr.get("code") == 0:
         log_save(0, f"获取直播服务器成功")
         log_save(0, f"直播服务器：【{stream_addr['data']['rtmp']['addr']}】")
         cb.copy(stream_addr['data']['rtmp']['addr'])
         log_save(0, f"已将 直播服务器 复制到剪贴板")
     else:
-        log_save(3, f"获取直播服务器失败：{stream_addr['error']}")
+        err_msg = stream_addr.get('message') or stream_addr.get('error') or stream_addr
+        log_save(3, f"获取直播服务器失败：{err_msg}")
     return True
 
 
@@ -6147,15 +6517,20 @@ def button_function_rtmp_stream_code_copy(props, prop):
     """
     # 获取默认账户
     b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
-    stream_addr = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(b_u_l_c.get_cookies())).get_live_stream_info()
+    cookies = b_u_l_c.get_cookies()
+    if not cookies:
+        log_save(3, "未登录账号，无法获取直播推流码")
+        return False
+    stream_addr = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(cookies)).get_live_stream_info()
     log_save(0, f"获取直播推流码返回：{stream_addr}")
-    if stream_addr["code"] == 0:
+    if stream_addr.get("code") == 0:
         log_save(0, f"获取直播推流码成功")
         log_save(0, f"直播推流码：【{stream_addr['data']['rtmp']['code']}】")
         cb.copy(stream_addr['data']['rtmp']['code'])
         log_save(0, f"已将 直播推流码 复制到剪贴板")
     else:
-        log_save(3, f"获取直播推流码失败：{stream_addr['message']}")
+        err_msg = stream_addr.get('message') or stream_addr.get('error') or stream_addr
+        log_save(3, f"获取直播推流码失败：{err_msg}")
         return False
     return True
 
@@ -6169,19 +6544,23 @@ def button_function_rtmp_stream_code_update(props, prop):
     Returns:
     """
     # 获取开播平台
-    live_streaming_platform = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'live_streaming_platform_comboBox')
+    live_streaming_platform = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'live_streaming_platform_comboBox') or "pc_link"
     log_save(0, f"使用【{live_streaming_platform}】平台 开播")
     # 获取默认账户
     b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
-    stream_addr = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(b_u_l_c.get_cookies())).fetch_stream_addr(live_streaming_platform, True)
+    cookies = b_u_l_c.get_cookies()
+    if not cookies:
+        log_save(3, "未登录账号，无法更新直播推流码")
+        return False
+    stream_addr = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(cookies)).fetch_stream_addr(live_streaming_platform, True)
     log_save(0, f"更新直播推流码返回：{stream_addr}")
-    if stream_addr["code"] == 0:
+    if stream_addr.get("code") == 0:
         log_save(0, f"更新直播推流码成功")
         log_save(0, f"直播推流码：【{stream_addr['data']['addr']['code']}】")
         cb.copy(stream_addr['data']['addr']['code'])
         log_save(0, f"已将 直播推流码 复制到剪贴板")
     else:
-        log_save(3, f"更新直播推流码失败：{stream_addr['message']}")
+        log_save(3, f"更新直播推流码失败：{stream_addr.get('message', stream_addr)}")
         return False
     # 重新开播
     button_function_stop_live()
@@ -6197,18 +6576,25 @@ def button_function_stop_live():
         log_save(0, f"停止推流")
         obs.obs_frontend_streaming_stop()
 
-    # 获取开播平台
-    live_streaming_platform = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'live_streaming_platform_comboBox')
-    log_save(0, f"使用【{live_streaming_platform}】平台 开播")
-
-
     b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
-    stop_live = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(b_u_l_c.get_cookies())).stop_live(live_streaming_platform)
+    cookies = b_u_l_c.get_cookies()
+    if not cookies:
+        log_save(2, "未登录账号，跳过关闭直播间请求")
+        return False
+
+    # 获取开播平台
+    live_streaming_platform = (
+        obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'live_streaming_platform_comboBox')
+        if GlobalVariableOfData.script_settings is not None else ""
+    ) or "pc_link"
+    log_save(0, f"使用【{live_streaming_platform}】平台 停播")
+
+    stop_live = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(cookies)).stop_live(live_streaming_platform)
     log_save(0, f"停播返回：{stop_live}")
-    if stop_live["code"] == 0:
+    if stop_live.get("code") == 0:
         log_save(0, f"停播成功。")
     else:
-        log_save(3, f"停播失败：【{stop_live['message']}】。")
+        log_save(3, f"停播失败：【{stop_live.get('message', stop_live)}】。")
         return False
 
     # 调整控件数据
@@ -6252,7 +6638,7 @@ def button_function_stop_live():
 
     # 设置 组合框【直播平台】 可见状态
     widget.ComboBox.liveStreamingPlatform.Visible = bool(room_status)
-    log_save(0, f"║║║设置 组合框【直播平台】 可见状态：{str(widget.Button.bliveWebJump.Visible)}")
+    log_save(0, f"║║║设置 组合框【直播平台】 可见状态：{str(widget.ComboBox.liveStreamingPlatform.Visible)}")
     # 设置 组合框【直播平台】 可用状态
     widget.ComboBox.liveStreamingPlatform.Enabled = True if ((not live_status) and room_status) else False
     log_save(0, f"║║║设置 组合框【直播平台】 可用状态：{str(widget.ComboBox.liveStreamingPlatform.Enabled)}")
@@ -6291,8 +6677,8 @@ def button_function_stop_live():
     widget.Button.liveRtmpCodeUpdate.Visible = True if (live_status and room_status) else False
     log_save(0, f"║║║设置 按钮【更新推流码并复制】 可见状态：{str(widget.Button.liveRtmpCodeUpdate.Visible)}")
     # 设置 按钮【更新推流码并复制】 可用状态
-    widget.Button.liveRtmpCodeUpdate.Obj_enabled = True if (live_status and room_status) else False
-    log_save(0, f"║║║设置 按钮【更新推流码并复制】 可用状态：{str(widget.Button.liveRtmpCodeUpdate.Obj_enabled)}")
+    widget.Button.liveRtmpCodeUpdate.Enabled = True if (live_status and room_status) else False
+    log_save(0, f"║║║设置 按钮【更新推流码并复制】 可用状态：{str(widget.Button.liveRtmpCodeUpdate.Enabled)}")
 
     # 设置 按钮【结束直播】 可见状态
     widget.Button.liveStop.Visible = True if (live_status and room_status) else False
@@ -6308,6 +6694,9 @@ def button_function_stop_live():
     log_save(0, f"╚{25 * '═'}调整控件数据{25 * '═'}╝")
     log_save(0, f"")
 
+    # 如果尚未构建 OBS 面板控件（例如推流结束事件直接触发停播），跳过界面刷新
+    if widget.Group.live.Obj is None:
+        return True
 
     # 分组框+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
     # ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -6438,9 +6827,9 @@ def button_function_stop_live():
     else:
         log_save(0, f"　│││🧩 按钮【更新推流码并复制】 可见状态 未 发生变动")
     # 设置 按钮【更新推流码并复制】 可用状态
-    if obs.obs_property_enabled(widget.Button.liveRtmpCodeUpdate.Obj) != widget.Button.liveRtmpCodeUpdate.Obj_enabled:
-        log_save(0, f"　│││✏️ 按钮【更新推流码并复制】 可用状态 发生变动: {obs.obs_property_enabled(widget.Button.liveRtmpCodeUpdate.Obj)}➡️{widget.Button.liveRtmpCodeUpdate.Obj_enabled}")
-        obs.obs_property_set_enabled(widget.Button.liveRtmpCodeUpdate.Obj, widget.Button.liveRtmpCodeUpdate.Obj_enabled)
+    if obs.obs_property_enabled(widget.Button.liveRtmpCodeUpdate.Obj) != widget.Button.liveRtmpCodeUpdate.Enabled:
+        log_save(0, f"　│││✏️ 按钮【更新推流码并复制】 可用状态 发生变动: {obs.obs_property_enabled(widget.Button.liveRtmpCodeUpdate.Obj)}➡️{widget.Button.liveRtmpCodeUpdate.Enabled}")
+        obs.obs_property_set_enabled(widget.Button.liveRtmpCodeUpdate.Obj, widget.Button.liveRtmpCodeUpdate.Enabled)
     else:
         log_save(0, f"　│││🧩 按钮【更新推流码并复制】 可用状态 未 发生变动")
     log_save(0, f"　││└{'─'*55}")
@@ -6524,7 +6913,7 @@ def button_function_creat_live_appointment(props, prop):
     log_save(0, f"直播预约分: {live_bookings_minute}")
     # 限制直播时间内范围
     if not (5 <= (live_bookings_day*24*60 + live_bookings_hour*60 + live_bookings_minute) <= 180*24*60):
-        log_save(3, f"直播预约时间: {live_bookings_day}天{live_bookings_hour}时{live_bookings_minute}分，需要大于 5min 以及 小于 59day")
+        log_save(3, f"直播预约时间: {live_bookings_day}天{live_bookings_hour}时{live_bookings_minute}分，需要大于 5min 以及 小于 180天")
         return False
     else:
         log_save(0, f"直播预约时间: {live_bookings_day}天{live_bookings_hour}时{live_bookings_minute}分")
@@ -6534,13 +6923,17 @@ def button_function_creat_live_appointment(props, prop):
     live_bookings_title = obs.obs_data_get_string(GlobalVariableOfData.script_settings, "live_bookings_title_textBox")
     log_save(0, f"直播预约标题: {live_bookings_title}")
     # 获取是否发动态
-    live_bookings_dynamic_is = obs.obs_data_get_bool(GlobalVariableOfData.script_settings, "live_bookings_dynamic_bool")
+    live_bookings_dynamic_is = obs.obs_data_get_bool(GlobalVariableOfData.script_settings, "live_bookings_dynamic_checkBox")
     log_save(0, f"直播预约是否发动态: {live_bookings_dynamic_is}")
     # 获取默认账户
     b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
+    cookies = b_u_l_c.get_cookies()
+    if not cookies:
+        log_save(3, "未登录账号，无法创建直播预约")
+        return False
     # 创建直播预约
     create_reserve_return = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=
-        dict2cookie(b_u_l_c.get_cookies())).create_reserve(title = live_bookings_title, live_plan_start_time = get_future_timestamp(live_bookings_day, live_bookings_hour, live_bookings_minute), create_dynamic = live_bookings_dynamic_is)
+        dict2cookie(cookies)).create_reserve(title = live_bookings_title, live_plan_start_time = get_future_timestamp(live_bookings_day, live_bookings_hour, live_bookings_minute), create_dynamic = live_bookings_dynamic_is)
     log_save(0, f"创建直播预约返回: {create_reserve_return}")
     if create_reserve_return['code'] == 0:
         log_save(0, f"创建直播预约成功")
@@ -6802,9 +7195,9 @@ def button_function_creat_live_appointment(props, prop):
     else:
         log_save(0, f"　│││🧩 复选框【是否发直播预约动态】 可用状态 未 发生变动")
     # 设置 复选框【是否发直播预约动态】 文本
-    if obs.obs_data_get_bool(GlobalVariableOfData.script_settings, 'live_bookings_dynamic_bool') != widget.CheckBox.liveBookingsDynamic.Bool:
-        log_save(0, f"　│││✏️ 复选框【是否发直播预约动态】 选中状态 发生变动: {obs.obs_data_get_bool(GlobalVariableOfData.script_settings, 'live_bookings_dynamic_bool')}➡️{widget.CheckBox.liveBookingsDynamic.Bool}")
-        obs.obs_data_set_bool(GlobalVariableOfData.script_settings, "live_bookings_dynamic_bool", widget.CheckBox.liveBookingsDynamic.Bool)
+    if obs.obs_data_get_bool(GlobalVariableOfData.script_settings, 'live_bookings_dynamic_checkBox') != widget.CheckBox.liveBookingsDynamic.Bool:
+        log_save(0, f"　│││✏️ 复选框【是否发直播预约动态】 选中状态 发生变动: {obs.obs_data_get_bool(GlobalVariableOfData.script_settings, 'live_bookings_dynamic_checkBox')}➡️{widget.CheckBox.liveBookingsDynamic.Bool}")
+        obs.obs_data_set_bool(GlobalVariableOfData.script_settings, "live_bookings_dynamic_checkBox", widget.CheckBox.liveBookingsDynamic.Bool)
     else:
         log_save(0, f"　│││🧩 复选框【是否发直播预约动态】 选中状态 未 发生变动")
     log_save(0, f"　││└{'─'*55}")
@@ -6888,12 +7281,16 @@ def button_function_cancel_live_appointment(props, prop):
     # 获取当前直播预约的sid
     live_bookings_sid = obs.obs_data_get_string(GlobalVariableOfData.script_settings, "live_bookings_comboBox")
     log_save(0, f"当前直播预约的sid: {live_bookings_sid}")
-    if live_bookings_sid in ["-1"]:
+    if not live_bookings_sid or live_bookings_sid in ["-1"]:
         log_save(3, f"无直播预约")
         return False
     # 获取默认账户
     b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
-    cancel_reserve_return = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(b_u_l_c.get_cookies())).cancel_reserve(live_bookings_sid)
+    cookies = b_u_l_c.get_cookies()
+    if not cookies:
+        log_save(3, "未登录账号，无法取消直播预约")
+        return False
+    cancel_reserve_return = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(cookies)).cancel_reserve(int(live_bookings_sid))
     log_save(0, f"取消直播预约返回: {cancel_reserve_return}")
     if cancel_reserve_return['code'] == 0:
         log_save(0, f"取消直播预约成功")
@@ -7153,9 +7550,9 @@ def button_function_cancel_live_appointment(props, prop):
     else:
         log_save(0, f"　│││🧩 复选框【是否发直播预约动态】 可用状态 未 发生变动")
     # 设置 复选框【是否发直播预约动态】 文本
-    if obs.obs_data_get_bool(GlobalVariableOfData.script_settings, 'live_bookings_dynamic_bool') != widget.CheckBox.liveBookingsDynamic.Bool:
-        log_save(0, f"　│││✏️ 复选框【是否发直播预约动态】 选中状态 发生变动: {obs.obs_data_get_bool(GlobalVariableOfData.script_settings, 'live_bookings_dynamic_bool')}➡️{widget.CheckBox.liveBookingsDynamic.Bool}")
-        obs.obs_data_set_bool(GlobalVariableOfData.script_settings, "live_bookings_dynamic_bool", widget.CheckBox.liveBookingsDynamic.Bool)
+    if obs.obs_data_get_bool(GlobalVariableOfData.script_settings, 'live_bookings_dynamic_checkBox') != widget.CheckBox.liveBookingsDynamic.Bool:
+        log_save(0, f"　│││✏️ 复选框【是否发直播预约动态】 选中状态 发生变动: {obs.obs_data_get_bool(GlobalVariableOfData.script_settings, 'live_bookings_dynamic_checkBox')}➡️{widget.CheckBox.liveBookingsDynamic.Bool}")
+        obs.obs_data_set_bool(GlobalVariableOfData.script_settings, "live_bookings_dynamic_checkBox", widget.CheckBox.liveBookingsDynamic.Bool)
     else:
         log_save(0, f"　│││🧩 复选框【是否发直播预约动态】 选中状态 未 发生变动")
     log_save(0, f"　││└{'─'*55}")
@@ -7254,5 +7651,10 @@ def script_unload():
     log_save(0, "╚══已卸载: bilibili-live══╝")
     log_save(0, "==保存日志文件==")
     log_save(0, f"{'═' * 120}\n")
-    with open(Path(GlobalVariableOfData.scriptsLogDir) / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.log", "w", encoding="utf-8") as f:
-        f.write(str(GlobalVariableOfData.logRecording))
+    try:
+        log_dir = Path(GlobalVariableOfData.scriptsLogDir) if GlobalVariableOfData.scriptsLogDir else Path(f"{script_path()}bilibili-live") / "log"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with open(log_dir / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.log", "w", encoding="utf-8") as f:
+            f.write(str(GlobalVariableOfData.logRecording))
+    except OSError as e:
+        obs.script_log(obs.LOG_ERROR, f"保存日志文件失败: {e}")

@@ -37,21 +37,23 @@ import types
 import urllib
 import urllib.request
 import zlib
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import lru_cache, reduce
+import http.cookiejar
 from pathlib import Path
-from typing import Optional, Dict, Literal, Union, List, Any, Callable, Iterator, TypedDict, Set, OrderedDict
+from typing import Optional, Dict, Literal, Union, List, Any, Callable, Iterator, TypedDict, Set
 from urllib.error import URLError
 from urllib.parse import quote, unquote, parse_qs, urlparse
 
 import pyperclip as cb
 import qrcode.main  # 必须这样，不能只 import qrcode
 import requests
+from requests.adapters import HTTPAdapter
 import websockets
 from PIL import Image, ImageOps
 from requests.exceptions import SSLError
-from werkzeug.serving import make_server
 
 import obspython as obs
 
@@ -67,54 +69,24 @@ def script_path():
 
 # import 结束 ====================================================================================================
 
-class FlaskServer:
-    """封装Flask服务器，提供start/stop接口"""
 
-    def __init__(self, app, host='0.0.0.0', port=5000):
-        self.app = app
-        self.host = host
-        self.port = port
-        self.server = None
-        self.thread = None
-        self._is_running = False
+class _NoCookiePolicy(http.cookiejar.DefaultCookiePolicy):
+    """禁止连接池 Session 自动保存/回传 Cookie，避免多账号串号"""
 
-    def start(self):
-        """启动服务器"""
-        if self._is_running:
-            log_save(obs.LOG_INFO, "服务器已经在运行")
-            return
+    def set_ok(self, cookie, request):
+        return False
 
-        def run_server():
-            self.server = make_server(self.host, self.port, self.app)
-            self._is_running = True
-            self.server.serve_forever()
+    def return_ok(self, cookie, request):
+        return False
 
-        self.thread = threading.Thread(target=run_server)
-        self.thread.daemon = True
-        self.thread.start()
 
-        # 等待服务器启动
-        time.sleep(1)
-        log_save(obs.LOG_INFO, f"服务器已启动: http://{self.host}:{self.port}")
-
-    def stop(self):
-        """停止服务器"""
-        if not self._is_running or not self.server:
-            log_save(obs.LOG_INFO, "服务器未运行")
-            return
-
-        self.server.shutdown()
-        self._is_running = False
-
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=5)
-
-        log_save(obs.LOG_INFO, "服务器已停止")
-        GlobalVariableOfData.server_thread = None
-
-    def is_running(self):
-        """检查服务器是否在运行"""
-        return self._is_running
+_HTTP_SESSION_LOCAL = threading.local()
+_HTTP_SESSIONS_REGISTRY: List[requests.Session] = []
+_HTTP_SESSIONS_LOCK = threading.Lock()
+_DEFAULT_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
 
 
 class NetworkErrorCode:
@@ -142,25 +114,65 @@ class SslErrorCode:
 
 
 # 工具类函数
+def _sanitize_headers_for_log(headers) -> Dict[str, Any]:
+    sanitized = {}
+    for key, value in dict(headers).items():
+        if key.lower() in {"cookie", "set-cookie", "authorization"}:
+            sanitized[key] = "<redacted>"
+        else:
+            sanitized[key] = value
+    return sanitized
+
+
 def log_request(title, method, url, headers, params=None, data=None):
     log_save(obs.LOG_DEBUG, f"[{title}] {method} {url}")
     if headers:
-        log_save(obs.LOG_DEBUG, f"[{title}] Headers: {json.dumps(dict(headers), ensure_ascii=False)}")
+        log_save(obs.LOG_DEBUG, f"[{title}] Headers: {json.dumps(_sanitize_headers_for_log(headers), ensure_ascii=False)}")
     if params:
         log_save(obs.LOG_DEBUG, f"[{title}] Params: {json.dumps(params, ensure_ascii=False)}")
     if data:
         log_save(obs.LOG_DEBUG, f"[{title}] Data: {json.dumps(data, ensure_ascii=False)}")
 
+
 def log_response(title, response):
     log_save(obs.LOG_DEBUG, f"[{title}] Status: {response.status_code}")
-    log_save(obs.LOG_DEBUG, f"[{title}] Headers: {json.dumps(dict(response.headers), ensure_ascii=False)}")
-    set_cookie = response.headers.get('Set-Cookie', '')
-    if set_cookie:
-        log_save(obs.LOG_DEBUG, f"[{title}] Set-Cookie: {set_cookie}")
-    log_save(obs.LOG_DEBUG, f"[{title}] Cookies: {response.cookies.get_dict()}")
+    log_save(obs.LOG_DEBUG, f"[{title}] Headers: {json.dumps(_sanitize_headers_for_log(response.headers), ensure_ascii=False)}")
+    cookie_keys = list(response.cookies.get_dict().keys())
+    if cookie_keys:
+        log_save(obs.LOG_DEBUG, f"[{title}] Cookie keys: {cookie_keys}")
+
 
 class Tools:
     """工具函数"""
+
+    @staticmethod
+    def get_http_session() -> requests.Session:
+        """获取当前线程复用的 HTTP 连接池 Session（禁用自动 Cookie 存储，避免多账号串号）"""
+        session = getattr(_HTTP_SESSION_LOCAL, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.cookies.set_policy(_NoCookiePolicy())
+            adapter = HTTPAdapter(pool_connections=10, pool_maxsize=20)
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
+            _HTTP_SESSION_LOCAL.session = session
+            with _HTTP_SESSIONS_LOCK:
+                _HTTP_SESSIONS_REGISTRY.append(session)
+        return session
+
+    @staticmethod
+    def close_http_sessions() -> None:
+        """关闭所有线程创建的 HTTP 连接池 Session"""
+        with _HTTP_SESSIONS_LOCK:
+            sessions = list(_HTTP_SESSIONS_REGISTRY)
+            _HTTP_SESSIONS_REGISTRY.clear()
+        for session in sessions:
+            try:
+                session.close()
+            except Exception:
+                pass
+        if hasattr(_HTTP_SESSION_LOCAL, "session"):
+            delattr(_HTTP_SESSION_LOCAL, "session")
 
     @staticmethod
     def check_network_connection() -> Dict[str, Union[Dict[str, Union[bool, list, float, str]], bool, str, int]]:
@@ -189,8 +201,8 @@ class Tools:
         # 1. 首先尝试快速DNS连接检查
         try:
             start_time = time.time()
-            # socket.create_connection(("8.8.8.8", 53), timeout=2)
-            socket.create_connection(("119.29.29.29", 53), timeout=3)  # 修改了DNS服务器为国内外都能用的腾讯云  @Phiomoe
+            with socket.create_connection(("119.29.29.29", 53), timeout=3):  # 修改了DNS服务器为国内外都能用的腾讯云  @Phiomoe
+                pass
             elapsed = (time.time() - start_time) * 1000
 
             result['connected'] = True
@@ -280,8 +292,9 @@ class Tools:
 
         try:
             start_time = time.time()
-            response = urllib.request.urlopen("http://example.com", timeout=3)
-            elapsed = (time.time() - start_time) * 1000
+            with urllib.request.urlopen("http://example.com", timeout=3) as response:
+                elapsed = (time.time() - start_time) * 1000
+                status_code = response.status
 
             result['connected'] = True
             result['code'] = NetworkErrorCode.NETWORK_CONNECTION_SUCCESS
@@ -290,7 +303,7 @@ class Tools:
             result['message'] = f'HTTP连接成功! 耗时: {elapsed:.2f}ms'
 
             http_result['success'] = True
-            http_result['status_code'] = response.status
+            http_result['status_code'] = status_code
             result['data']['services_checked'].append(http_result)
 
             return result
@@ -336,21 +349,21 @@ class Tools:
         }
 
         try:
-            # 尝试使用 SSL 验证进行请求
-            response = requests.head(
+            # 尝试使用 SSL 验证进行请求（附带浏览器 UA 避免 B 站返回 412）
+            response = Tools.get_http_session().head(
                 test_url,
+                headers={"User-Agent": _DEFAULT_BROWSER_UA},
                 timeout=timeout,
                 verify=True  # 强制启用验证
             )
 
-            # 记录响应状态码
+            # 记录响应状态码；只要 HTTPS 握手成功收到服务端响应，SSL 证书验证即为通过
             result['data']['status_code'] = response.status_code
 
-            # 检查响应状态
-            if response.status_code >= 400:
+            if response.status_code >= 500:
                 result['success'] = False
                 result['code'] = SslErrorCode.SSL_NETWORK_ERROR
-                result['message'] = f"测试请求返回错误状态: {response.status_code}"
+                result['message'] = f"测试请求返回服务端错误状态: {response.status_code}"
 
         except SSLError as e:
             # 捕获 SSL 验证错误
@@ -434,7 +447,7 @@ class Tools:
             - 'Message': 成功时为"Success"，失败时为错误信息
         """
         try:
-            with requests.get(url, headers=headers, stream=True, verify=verify_ssl) as response:
+            with Tools.get_http_session().get(url, headers=headers, stream=True, verify=verify_ssl, timeout=15) as response:
                 response.raise_for_status()
                 image_data = io.BytesIO()
                 for chunk in response.iter_content(chunk_size=8192):
@@ -491,9 +504,9 @@ class Tools:
             key_str = str(key)
             value_str = str(value)
 
-            # 对值进行 URL 编码（如果启用）
+            # 对值进行 URL 编码（如果启用；先解码避免对已编码的 %2C 等二次编码）
             if encode_values:
-                value_str = quote(value_str)
+                value_str = quote(unquote(value_str))
 
             # 添加到结果列表
             cookie_parts.append(f"{key_str}={value_str}")
@@ -789,17 +802,10 @@ class Tools:
         # 生成二维码图像
         img = qr.make_image()
 
-        # 创建内存缓冲区用于ASCII输出
+        # 创建内存缓冲区用于ASCII输出（直接传入 out=output，不篡改全局 sys.stdout）
         output = io.StringIO()
-        sys.stdout = output
-
-        try:
-            # 生成ASCII表示
-            qr.print_ascii(out=None, tty=False, invert=invert)
-            output_str = output.getvalue()
-        finally:
-            # 确保恢复标准输出
-            sys.stdout = sys.__stdout__
+        qr.print_ascii(out=output, tty=False, invert=invert)
+        output_str = output.getvalue()
 
         # 处理颜色反转
         if invert:
@@ -928,10 +934,10 @@ class Tools:
                 raise ValueError("目标宽度必须小于原宽度")
             new_width = target_width
         elif scale_factor:
-            if scale_factor < original_height:
-                raise ValueError("比例因子必须小于原高度")
-            if 1 < scale_factor:
+            if scale_factor <= 1:
                 raise ValueError("比例因子必须大于1")
+            if scale_factor >= original_height:
+                raise ValueError("比例因子必须小于原高度")
             new_width = original_width / scale_factor
         new_height = new_width / width_height_ratio
         zooming_pil_image = pil_image.resize((round(new_width), round(new_height)), resampling_filter)
@@ -1030,8 +1036,11 @@ class Tools:
 
 
 class DanmuProtoDecoder:
-    def __init__(self):
-        self.online_rank_v3_pb2 = """
+    _online_rank_v3_mod = None
+    _interact_word_v2_mod = None
+    _mod_lock = threading.Lock()
+
+    online_rank_v3_pb2 = """
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import descriptor_pool as _descriptor_pool
 from google.protobuf import runtime_version as _runtime_version
@@ -1111,7 +1120,7 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_GOLDRANKBROADCAST_GOLDRANKBRODCASTITEM']._serialized_end=2745
 # @@protoc_insertion_point(module_scope)
 """
-        self.interact_word_v2_pb2 = """
+    interact_word_v2_pb2 = """
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import descriptor_pool as _descriptor_pool
 from google.protobuf import runtime_version as _runtime_version
@@ -1200,14 +1209,28 @@ if not _descriptor._USE_C_DESCRIPTORS:
 # @@protoc_insertion_point(module_scope)
 """
 
+    @classmethod
+    def _get_online_rank_v3_module(cls):
+        if cls._online_rank_v3_mod is None:
+            with cls._mod_lock:
+                if cls._online_rank_v3_mod is None:
+                    cls._online_rank_v3_mod = Tools.str_to_module("online_rank_v3_pb2", cls.online_rank_v3_pb2)
+        return cls._online_rank_v3_mod
+
+    @classmethod
+    def _get_interact_word_v2_module(cls):
+        if cls._interact_word_v2_mod is None:
+            with cls._mod_lock:
+                if cls._interact_word_v2_mod is None:
+                    cls._interact_word_v2_mod = Tools.str_to_module("interact_word_v2_pb2", cls.interact_word_v2_pb2)
+        return cls._interact_word_v2_mod
+
     # 更完整的解决方案：使用protobuf库编译proto文件
     def decode_online_rank_v3_protobuf(self, base64_string):
         """
-        使用protobuf库完整解码（需要先编译proto文件）
+        使用protobuf库完整解码（缓存编译模块，避免每条消息重复 exec）
         """
-        # 导入编译后的模块
-        online_rank_v3_pb2 = Tools.str_to_module("online_rank_v3_pb2", self.online_rank_v3_pb2)
-        # 解码
+        online_rank_v3_pb2 = self._get_online_rank_v3_module()
         pb_data = base64.b64decode(base64_string)
         message = online_rank_v3_pb2.GoldRankBroadcast()
         message.ParseFromString(pb_data)
@@ -1217,11 +1240,9 @@ if not _descriptor._USE_C_DESCRIPTORS:
 
     def decode_interact_word_v2_protobuf(self, base64_string):
         """
-        使用protobuf库完整解码（需要先编译proto文件）
+        使用protobuf库完整解码（缓存编译模块，避免每条消息重复 exec）
         """
-        # 导入编译后的模块
-        interact_word_v2_pb2 = Tools.str_to_module("interact_word_v2_pb2", self.interact_word_v2_pb2)
-        # 解码
+        interact_word_v2_pb2 = self._get_interact_word_v2_module()
         pb_data = base64.b64decode(base64_string)
         message = interact_word_v2_pb2.InteractWord()
         message.ParseFromString(pb_data)
@@ -1281,7 +1302,8 @@ class OptimizedMessageDeduplication:
 
         # 检查是否重复
         if message_hash in self.message_store:
-            # 更新访问时间
+            # 同步更新时间戳并移至末尾，保持 OrderedDict 时间单调递增
+            self.message_store[message_hash] = current_time
             self.message_store.move_to_end(message_hash)
             return False
 
@@ -1344,19 +1366,26 @@ class BiliDanmu:
         self.cookie = headers['cookie']
 
     def _get_websocket_client(self, roomid: int):
-        danmu_info = WbiSigna(self.headers).get_danmu_info(roomid)
-        log_save(obs.LOG_INFO, f"{danmu_info}")
+        danmu_info = WbiSigna(self.headers, GlobalVariableOfData.sslVerification).get_danmu_info(roomid)
+        if not danmu_info or not danmu_info.get("success") or not danmu_info.get("data"):
+            raise RuntimeError(f"获取弹幕服务器信息失败: {danmu_info}")
+        host_list = danmu_info['data'].get('host_list') or []
+        if not host_list:
+            raise RuntimeError("弹幕服务器列表为空")
         token = danmu_info['data']['token']
-        host = danmu_info['data']['host_list'][-1]
+        host = host_list[-1]
         wss_url = f"wss://{host['host']}:{host['wss_port']}/sub"
 
-        user_info = BilibiliCSRFAuthenticator(self.headers).get_user_live_info()['data']
+        user_info_resp = BilibiliCSRFAuthenticator(self.headers, GlobalVariableOfData.sslVerification).get_user_live_info()
+        if not user_info_resp or not user_info_resp.get("success") or not user_info_resp.get("data"):
+            raise RuntimeError(f"获取直播用户信息失败: {user_info_resp}")
+        user_info = user_info_resp['data']
         cookies = Tools.parse_cookie(self.cookie)
         auth_body = {
             "uid": user_info["uid"],
             "roomid": roomid,
             "protover": 2,
-            "buvid": cookies['buvid3'],
+            "buvid": cookies.get('buvid3', ''),
             "platform": "web",
             "type": 3,
             "key": token
@@ -1421,8 +1450,10 @@ class BiliDanmu:
             self.connectionStoppedCallback: Callable[[], None] = lambda: None
             """连接已停止回调，无参"""
             self.connection_tasks = []  # 异步任务列表
+            self._heartbeat_tasks: Set[asyncio.Task] = set()
+            self._proto_decoder = DanmuProtoDecoder()
             self.running = False
-            self._stop_event = asyncio.Event()  # 用于等待停止信号
+            self._stop_event: Optional[asyncio.Event] = None  # 在事件循环内初始化
             self._loop = None  # 存储事件循环引用
 
         async def connect(self):
@@ -1431,6 +1462,7 @@ class BiliDanmu:
             max_retries = 5
 
             while self.running and retry_count < max_retries:
+                heartbeat_task = None
                 try:
                     async with websockets.connect(
                             self.url,
@@ -1438,7 +1470,7 @@ class BiliDanmu:
                             ping_timeout=10,
                             close_timeout=10
                     ) as ws:
-                        await self.on_open(ws)
+                        heartbeat_task = await self.on_open(ws)
                         retry_count = 0  # 成功连接后重置重试计数
 
                         while self.running:
@@ -1455,6 +1487,8 @@ class BiliDanmu:
                             except websockets.exceptions.ConnectionClosed:
                                 break
 
+                except asyncio.CancelledError:
+                    raise
                 except Exception as e:
                     if not self.running:
                         break
@@ -1463,6 +1497,10 @@ class BiliDanmu:
 
                     asyncio.create_task(self._connection_failure_callback(delay, retry_count))
                     await asyncio.sleep(delay)
+                finally:
+                    if heartbeat_task and not heartbeat_task.done():
+                        heartbeat_task.cancel()
+                        self._heartbeat_tasks.discard(heartbeat_task)
 
         async def _connection_failure_callback(self, delay, retry_count):
             self.connectionFailureCallback(delay, retry_count)
@@ -1482,8 +1520,11 @@ class BiliDanmu:
                     auth_response: bytes = await asyncio.wait_for(ws.recv(), timeout=10)
                     # 异步处理认证响应
                     asyncio.create_task(self._handle_certification_response(auth_response))
-                    # 启动心跳任务
-                    asyncio.create_task(self.send_heartbeat(ws))
+                    # 启动心跳任务并纳入生命周期管理
+                    hb_task = asyncio.create_task(self.send_heartbeat(ws))
+                    self._heartbeat_tasks.add(hb_task)
+                    hb_task.add_done_callback(self._heartbeat_tasks.discard)
+                    return hb_task
                 except asyncio.TimeoutError:
                     asyncio.create_task(self._authentication_response_timeout_callback())
                     raise
@@ -1552,46 +1593,55 @@ class BiliDanmu:
             return header + content_bytes
 
         async def unpack(self, byte_buffer: bytes):
-            package_len = int.from_bytes(byte_buffer[0:4], 'big')
-            head_length = int.from_bytes(byte_buffer[4:6], 'big')
-            prot_ver = int.from_bytes(byte_buffer[6:8], 'big')
-            opt_code = int.from_bytes(byte_buffer[8:12], 'big')
-            sequence = int.from_bytes(byte_buffer[12:16], 'big')
+            buf_len = len(byte_buffer)
+            offset = 0
+            while offset + 16 <= buf_len:
+                package_len = int.from_bytes(byte_buffer[offset:offset + 4], 'big')
+                head_length = int.from_bytes(byte_buffer[offset + 4:offset + 6], 'big')
+                prot_ver = int.from_bytes(byte_buffer[offset + 6:offset + 8], 'big')
+                opt_code = int.from_bytes(byte_buffer[offset + 8:offset + 12], 'big')
 
-            content_bytes = byte_buffer[16:package_len]
+                if head_length < 16 or package_len < head_length or offset + package_len > buf_len:
+                    break
 
-            if prot_ver == 0:
-                pass
-            elif prot_ver == 2:
-                content_bytes = zlib.decompress(content_bytes)
-                await self.unpack(content_bytes)
-                return
-            elif prot_ver == 3:
-                pass
+                content_bytes = byte_buffer[offset + head_length:offset + package_len]
+                offset += package_len
 
-            content = content_bytes.decode('utf-8')
-            if not self.o_m_d.add(content):
-                return
+                if prot_ver == 2:
+                    try:
+                        decompressed = zlib.decompress(content_bytes)
+                    except Exception:
+                        continue
+                    await self.unpack(decompressed)
+                    continue
+                elif prot_ver == 3:
+                    continue
 
-            if opt_code == 5:  # SEND_SMS_REPLY
-                try:
-                    content_dict: dict = json.loads(content)
-                    if content_dict['cmd'] == "INTERACT_WORD_V2":
-                        content_dict['data'] = DanmuProtoDecoder().decode_interact_word_v2_protobuf(
-                            content_dict['data']['pb'])
-                    elif content_dict['cmd'] == "ONLINE_RANK_V3":
-                        content_dict['data'] = DanmuProtoDecoder().decode_online_rank_v3_protobuf(
-                            content_dict['data']['pb'])
+                # opt_code == 3 为二进制 4 字节人气值心跳回复，直接跳过 UTF-8 解码以免中断后续分包
+                if opt_code == 3:
+                    continue
 
-                    # 异步处理回调
-                    asyncio.create_task(self._handle_opt_code5(content_dict))
-                except:
-                    pass
-            elif opt_code == 8:  # AUTH_REPLY
-                asyncio.create_task(self._handle_opt_code8(content))
+                content = content_bytes.decode('utf-8', errors='ignore')
+                if not content or not self.o_m_d.add(content):
+                    continue
 
-            if len(byte_buffer) > package_len:
-                await self.unpack(byte_buffer[package_len:])
+                if opt_code == 5:  # SEND_SMS_REPLY
+                    try:
+                        content_dict: dict = json.loads(content)
+                        cmd = content_dict.get('cmd')
+                        if cmd == "INTERACT_WORD_V2":
+                            content_dict['data'] = self._proto_decoder.decode_interact_word_v2_protobuf(
+                                content_dict['data']['pb'])
+                        elif cmd == "ONLINE_RANK_V3":
+                            content_dict['data'] = self._proto_decoder.decode_online_rank_v3_protobuf(
+                                content_dict['data']['pb'])
+
+                        # 异步处理回调
+                        asyncio.create_task(self._handle_opt_code5(content_dict))
+                    except Exception:
+                        pass
+                elif opt_code == 8:  # AUTH_REPLY
+                    asyncio.create_task(self._handle_opt_code8(content))
 
         async def _handle_opt_code8(self, content: str):
             """异步处理 opt_code 8 回调"""
@@ -1604,20 +1654,23 @@ class BiliDanmu:
         async def start_async(self):
             """异步启动方法 - 会一直运行直到收到停止信号"""
             self.running = True
-            self._stop_event.clear()
-            self.connection_tasks.clear()
             self._loop = asyncio.get_running_loop()  # 获取当前运行的事件循环
+            self._stop_event = asyncio.Event()
+            self.connection_tasks.clear()
 
             asyncio.create_task(self._multiple_messages_callback(self.num_r))
 
             # 创建多个连接任务
             for i in range(self.num_r):
+                if not self.running:
+                    break
                 task = asyncio.create_task(self.connect(), name=f"DanmuConn-{i}")
                 self.connection_tasks.append(task)
                 if i < self.num_r - 1:  # 最后一个连接不需要等待
                     await asyncio.sleep(self.connection_interval)  # 间隔连接
 
-            asyncio.create_task(self._multiple_messages_success_callback())
+            if self.running:
+                asyncio.create_task(self._multiple_messages_success_callback())
 
             # 等待停止信号
             await self._stop_event.wait()
@@ -1640,10 +1693,10 @@ class BiliDanmu:
                 # 运行异步启动方法
                 asyncio.run(self.start_async())
             except KeyboardInterrupt:
-                asyncio.create_task(self._interrupt_startup_callback())
+                self.interruptStartupCallback()
                 self.stop()
             except Exception as e:
-                asyncio.create_task(self._abnormal_startup_callback(e))
+                self.abnormalStartupCallback(e)
                 self.stop()
 
         async def _interrupt_startup_callback(self):
@@ -1654,13 +1707,22 @@ class BiliDanmu:
 
         async def stop_async(self):
             """异步停止方法"""
-            if not self.running:
+            if not self.running and not self.connection_tasks and not self._heartbeat_tasks:
                 return
 
             self.running = False
-            self._stop_event.set()  # 触发停止信号
+            if self._stop_event is not None:
+                self._stop_event.set()  # 触发停止信号
 
             asyncio.create_task(self._stop_connection_callback())
+
+            # 取消所有心跳任务
+            for hb_task in list(self._heartbeat_tasks):
+                if not hb_task.done():
+                    hb_task.cancel()
+            if self._heartbeat_tasks:
+                await asyncio.gather(*list(self._heartbeat_tasks), return_exceptions=True)
+                self._heartbeat_tasks.clear()
 
             # 取消所有连接任务
             for task in self.connection_tasks:
@@ -1670,6 +1732,7 @@ class BiliDanmu:
             # 等待所有任务完成
             if self.connection_tasks:
                 await asyncio.gather(*self.connection_tasks, return_exceptions=True)
+                self.connection_tasks.clear()
 
             asyncio.create_task(self._connection_stopped_callback())
 
@@ -1680,15 +1743,20 @@ class BiliDanmu:
             self.connectionStoppedCallback()
 
         def stop(self):
-            """同步停止方法"""
-            # 如果已经有运行的事件循环，使用它
+            """同步/跨线程安全停止方法"""
+            self.running = False
             try:
-                loop = asyncio.get_running_loop()
-                # 如果已经有运行的事件循环，创建任务来执行停止
-                asyncio.create_task(self.stop_async())
+                running_loop = asyncio.get_running_loop()
             except RuntimeError:
-                # 如果没有运行的事件循环，创建一个
-                asyncio.run(self.stop_async())
+                running_loop = None
+
+            if self._loop is not None and self._loop.is_running():
+                if running_loop is self._loop:
+                    asyncio.create_task(self.stop_async())
+                else:
+                    asyncio.run_coroutine_threadsafe(self.stop_async(), self._loop)
+            elif running_loop is not None:
+                asyncio.create_task(self.stop_async())
 
 
 class WebSocketServer:
@@ -1700,6 +1768,7 @@ class WebSocketServer:
         self.danmu_processor = None
         self.running = False
         self._server_task: Optional[asyncio.Task] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self.registerCallback: Callable = lambda clients_count: None
         """注册新的客户端连接回调, 参数为注册用户数量"""
         self.unregisterCallback: Callable = lambda clients_count: None
@@ -1739,26 +1808,17 @@ class WebSocketServer:
             return
 
         message_json = json.dumps(message, ensure_ascii=False)
+        clients = list(self.connected_clients)
 
-        # 收集断开连接的客户端
-        disconnected_clients = []
+        results = await asyncio.gather(
+            *(client.send(message_json) for client in clients),
+            return_exceptions=True
+        )
 
-        # 使用 asyncio.gather 并行发送消息
-        tasks = []
-        for client in self.connected_clients:
-            try:
-                task = asyncio.create_task(client.send(message_json))
-                tasks.append(task)
-            except Exception:
-                disconnected_clients.append(client)
-
-        # 等待所有发送任务完成
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-        # 移除断开连接的客户端
-        for client in disconnected_clients:
-            await self.unregister(client)
+        # 移除发送失败/已断开连接的客户端
+        for client, result in zip(clients, results):
+            if isinstance(result, Exception):
+                await self.unregister(client)
 
     async def handle_client(self, websocket):
         """处理客户端连接"""
@@ -1807,16 +1867,16 @@ class WebSocketServer:
 
     def send_danmu_message_sync(self, danmu_data: Dict[str, Any]):
         """同步方式发送弹幕消息（用于从其他线程调用）"""
-        if self.running:
-            # 如果从其他线程调用，使用 run_coroutine_threadsafe
+        if self.running and self._loop is not None and self._loop.is_running():
             asyncio.run_coroutine_threadsafe(
                 self.send_danmu_message(danmu_data),
-                asyncio.get_event_loop()
+                self._loop
             )
 
     async def start_server_async(self):
         """异步启动 WebSocket 服务器"""
         self.running = True
+        self._loop = asyncio.get_running_loop()
         self.server = await websockets.serve(
             self.handle_client,
             self.host,
@@ -1863,9 +1923,20 @@ class WebSocketServer:
         self.serverStopCallback()
 
     def stop_server(self):
-        """同步停止服务器"""
+        """同步/跨线程安全停止服务器"""
+        self.running = False
         if self._server_task and not self._server_task.done():
-            self._server_task.cancel()
+            if self._loop is not None and self._loop.is_running():
+                try:
+                    current_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    current_loop = None
+                if current_loop is self._loop:
+                    self._server_task.cancel()
+                else:
+                    self._loop.call_soon_threadsafe(self._server_task.cancel)
+            else:
+                self._server_task.cancel()
 
     async def run_forever(self):
         """运行服务器直到停止"""
@@ -1929,6 +2000,8 @@ class BilibiliUserConfigManager:
             config_path: 配置文件路径
         """
         self.config_path = pathlib.Path(config_path)
+        self._cache_config: Optional[Dict] = None
+        self._cache_stat: Optional[tuple] = None
         self._ensure_config_file()
 
     def _ensure_config_file(self) -> OperationResult:
@@ -1966,20 +2039,52 @@ class BilibiliUserConfigManager:
             return self._create_error_result(f"配置文件初始化失败: {str(e)}")
 
     def _read_config(self) -> Dict:
-        """读取配置文件内容"""
+        """读取配置文件内容（按文件 mtime+size 缓存，避免高频重复磁盘 I/O）"""
         try:
+            st = self.config_path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+            if self._cache_config is not None and self._cache_stat == sig:
+                return {
+                    "default_user": self._cache_config.get("default_user"),
+                    "users": {k: v.copy() for k, v in self._cache_config.get("users", {}).items()}
+                }
             with open(self.config_path, 'r', encoding='utf-8') as f:
-                return json.load(f)
+                data = json.load(f)
+            if isinstance(data, dict) and "users" in data:
+                self._cache_config = {
+                    "default_user": data.get("default_user"),
+                    "users": {k: v.copy() if isinstance(v, dict) else v for k, v in data.get("users", {}).items()}
+                }
+                self._cache_stat = sig
+            return data
         except (FileNotFoundError, json.JSONDecodeError) as e:
+            self._cache_config = None
+            self._cache_stat = None
             raise RuntimeError(f"配置文件损坏或格式错误: {str(e)}")
 
     def _write_config(self, config: Dict) -> OperationResult:
-        """写入配置文件"""
+        """原子写入配置文件，防止中途异常损坏配置"""
+        tmp_path = self.config_path.with_suffix(self.config_path.suffix + ".tmp")
         try:
-            with open(self.config_path, 'w', encoding='utf-8') as f:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp_path, 'w', encoding='utf-8') as f:
                 json.dump(config, f, ensure_ascii=False, indent=4)
+            os.replace(tmp_path, self.config_path)
+            st = self.config_path.stat()
+            self._cache_config = {
+                "default_user": config.get("default_user"),
+                "users": {k: v.copy() if isinstance(v, dict) else v for k, v in config.get("users", {}).items()}
+            }
+            self._cache_stat = (st.st_mtime_ns, st.st_size)
             return self._create_success_result("配置文件写入成功")
         except Exception as e:
+            self._cache_config = None
+            self._cache_stat = None
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except Exception:
+                pass
             return self._create_error_result(f"配置文件写入失败: {str(e)}")
 
     def _validate_cookies(self, cookies: Dict[str, str], required_keys: set) -> OperationResult:
@@ -2032,13 +2137,14 @@ class BilibiliUserConfigManager:
                 return self._create_error_result(f"用户 {uid} 已存在，请使用update_user进行更新")
 
             # 添加时间戳
+            was_empty = not config["users"]
             user_data = cookies.copy()
             user_data["last_updated"] = datetime.now().isoformat()
 
             config["users"][uid] = user_data
 
             # 如果是第一个用户，自动设置为默认用户
-            if (not config["default_user"]) and (not config["users"]):
+            if (not config["default_user"]) and was_empty:
                 config["default_user"] = uid
 
             write_result = self._write_config(config)
@@ -2072,10 +2178,6 @@ class BilibiliUserConfigManager:
                 return self._create_error_result("不能删除默认用户，请先更改默认用户设置")
 
             del config["users"][user_id_str]
-
-            # 如果删除的是默认用户，清空默认用户设置
-            if config["default_user"] == user_id_str:
-                config["default_user"] = None
 
             write_result = self._write_config(config)
             if not write_result["success"]:
@@ -2279,184 +2381,6 @@ class BilibiliUserConfigManager:
             return 0
 
 
-class CommonTitlesManager:
-    """
-    管理用户常用标题的JSON文件
-
-    功能:
-    - 管理 {user_id: [title1, title2, ...]} 格式的JSON文件
-    - 每个用户的标题列表最多包含5个元素
-    - 支持增删改查操作
-    - 自动创建不存在的目录和文件
-
-    参数:
-        directory: 文件存放目录
-    """
-
-    def __init__(self, directory: Union[str, Path]):
-        """
-        初始化CommonTitlesManager
-
-        Args:
-            directory: 文件存放目录
-        """
-        self.directory = Path(directory)
-        self.filepath = self.directory / "commonData.json"
-        self.data: Dict[str, List[str]] = {}
-
-        # 确保目录存在
-        self.directory.mkdir(parents=True, exist_ok=True)
-
-        # 如果文件不存在则创建
-        if not self.filepath.exists():
-            self._save_data()
-        else:
-            self._load_data()
-
-    def _load_data(self) -> None:
-        """从文件加载数据"""
-        try:
-            with open(self.filepath, 'r', encoding='utf-8') as f:
-                self.data = json.load(f)
-        except (json.JSONDecodeError, FileNotFoundError):
-            # 文件为空或格式错误时创建新文件
-            self.data = {}
-            self._save_data()
-
-    def _save_data(self) -> None:
-        """保存数据到文件"""
-        with open(self.filepath, 'w', encoding='utf-8') as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=2)
-
-    def get_titles(self, user_id: str) -> List[str]:
-        """
-        获取指定用户的常用标题列表
-
-        Args:
-            user_id: 用户ID
-
-        Returns:
-            该用户的常用标题列表（如果没有则为空列表）
-        """
-        return self.data.get(user_id, [])
-
-    def add_title(self, user_id: str, title: str) -> None:
-        """
-        为用户添加新标题
-
-        特点:
-        - 如果标题已存在，则移动到列表最前面
-        - 确保列表长度不超过5个
-        - 如果用户不存在，则创建新条目
-
-        Args:
-            user_id: 用户ID
-            title: 要添加的标题
-        """
-        titles = self.get_titles(user_id)
-
-        # 移除重复项（如果存在）
-        if title in titles:
-            titles.remove(title)
-
-        # 添加到列表开头
-        titles.insert(0, title)
-
-        # 确保不超过5个元素
-        if len(titles) > 5:
-            titles = titles[:5]
-
-        # 更新数据并保存
-        self.data[user_id] = titles
-        self._save_data()
-
-    def remove_title(self, user_id: str, title: str) -> bool:
-        """
-        移除用户的指定标题
-
-        Args:
-            user_id: 用户ID
-            title: 要移除的标题
-
-        Returns:
-            True: 成功移除
-            False: 标题不存在
-        """
-        if user_id not in self.data:
-            return False
-
-        titles = self.data[user_id]
-
-        if title in titles:
-            titles.remove(title)
-            # 如果列表为空，则删除用户条目
-            if not titles:
-                del self.data[user_id]
-            self._save_data()
-            return True
-        return False
-
-    def update_title(self, user_id: str, old_title: str, new_title: str) -> bool:
-        """
-        更新用户的标题
-
-        Args:
-            user_id: 用户ID
-            old_title: 要替换的旧标题
-            new_title: 新标题
-
-        Returns:
-            True: 更新成功
-            False: 旧标题不存在
-        """
-        if user_id not in self.data:
-            return False
-
-        titles = self.data[user_id]
-
-        if old_title in titles:
-            # 替换标题并移动到列表前面
-            index = titles.index(old_title)
-            titles.pop(index)
-            titles.insert(0, new_title)
-            self._save_data()
-            return True
-        return False
-
-    def clear_user_titles(self, user_id: str) -> None:
-        """
-        清除指定用户的所有标题
-
-        Args:
-            user_id: 用户ID
-        """
-        if user_id in self.data:
-            del self.data[user_id]
-            self._save_data()
-
-    def get_all_users(self) -> List[str]:
-        """
-        获取所有有标题的用户ID列表
-
-        Returns:
-            用户ID列表
-        """
-        return list(self.data.keys())
-
-    def get_all_data(self) -> Dict[str, List[str]]:
-        """
-        获取所有数据
-
-        Returns:
-            完整的{user_id: titles}字典
-        """
-        return self.data.copy()
-
-    def __str__(self) -> str:
-        """返回数据的字符串表示"""
-        return json.dumps(self.data, ensure_ascii=False, indent=2)
-
-
 class CommonDataManager:
     """
     管理用户多种类型常用数据的JSON文件
@@ -2507,9 +2431,20 @@ class CommonDataManager:
             self._save_data()
 
     def _save_data(self) -> None:
-        """保存数据到文件"""
-        with open(self.filepath, 'w', encoding='utf-8') as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=2)
+        """原子保存数据到文件，避免中途异常损坏数据"""
+        self.filepath.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.filepath.with_suffix(self.filepath.suffix + ".tmp")
+        try:
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(self.data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, self.filepath)
+        except Exception:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except Exception:
+                pass
+            raise
 
     def _convert_old_format(self) -> None:
         """将旧格式数据转换为新格式"""
@@ -2524,7 +2459,7 @@ class CommonDataManager:
         if needs_save:
             self._save_data()
 
-    def get_data(self, user_id: str, data_type: str) -> List[str]:
+    def get_data(self, user_id: Optional[str], data_type: str) -> List[str]:
         """
         获取指定用户的指定类型数据列表
 
@@ -2535,12 +2470,12 @@ class CommonDataManager:
         Returns:
             该用户的指定类型数据列表（如果没有则为空列表）
         """
-        if user_id not in self.data:
+        if not user_id or user_id not in self.data:
             return []
 
         return self.data[user_id].get(data_type, [])
 
-    def add_data(self, user_id: str, data_type: str, item: str, maximum: int = 5) -> None:
+    def add_data(self, user_id: Optional[str], data_type: str, item: str, maximum: int = 5) -> None:
         """
         为用户添加新数据项
 
@@ -2556,6 +2491,8 @@ class CommonDataManager:
             data_type: 数据类型
             item: 要添加的数据项
         """
+        if not user_id:
+            return
         # 确保用户数据存在
         if user_id not in self.data:
             self.data[user_id] = {}
@@ -2701,6 +2638,17 @@ class CommonDataManager:
 
 
 class WbiSigna:
+    _wbi_keys_cache: Optional[tuple] = None
+    _wbi_keys_ts: float = 0.0
+    _wbi_keys_ttl: float = 1800.0
+    _wbi_keys_lock = threading.Lock()
+    _MIXIN_KEY_ENC_TAB = [
+        46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+        33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+        61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
+        36, 20, 34, 44, 52
+    ]
+
     def __init__(self, headers: dict, verify_ssl: bool = True):
         """
         wbi签名的api
@@ -2710,6 +2658,30 @@ class WbiSigna:
         self.headers = headers
         self.verify_ssl = verify_ssl
 
+    def _get_wbi_keys(self) -> tuple[str, str]:
+        """获取并缓存最新的 img_key 和 sub_key（TTL 30 分钟）"""
+        now = time.time()
+        with WbiSigna._wbi_keys_lock:
+            if WbiSigna._wbi_keys_cache is not None and (now - WbiSigna._wbi_keys_ts) < WbiSigna._wbi_keys_ttl:
+                return WbiSigna._wbi_keys_cache
+
+        resp = Tools.get_http_session().get(
+            'https://api.bilibili.com/x/web-interface/nav',
+            headers=self.headers,
+            verify=self.verify_ssl,
+            timeout=15
+        )
+        resp.raise_for_status()
+        json_content = resp.json()
+        img_url: str = json_content['data']['wbi_img']['img_url']
+        sub_url: str = json_content['data']['wbi_img']['sub_url']
+        img_key = img_url.rsplit('/', 1)[1].split('.')[0]
+        sub_key = sub_url.rsplit('/', 1)[1].split('.')[0]
+        with WbiSigna._wbi_keys_lock:
+            WbiSigna._wbi_keys_cache = (img_key, sub_key)
+            WbiSigna._wbi_keys_ts = time.time()
+        return img_key, sub_key
+
     def wbi(self, data: dict):
         """
         WBI 签名
@@ -2717,22 +2689,15 @@ class WbiSigna:
         @return: requests的 params 参数
         @rtype: dict
         """
-        mixinKeyEncTab = [
-            46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
-            33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
-            61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
-            36, 20, 34, 44, 52
-        ]
-
         def getMixinKey(orig: str):
             """对 imgKey 和 subKey 进行字符顺序打乱编码"""
-            return reduce(lambda s, i: s + orig[i], mixinKeyEncTab, '')[:32]
+            return reduce(lambda s, i: s + orig[i], WbiSigna._MIXIN_KEY_ENC_TAB, '')[:32]
 
         def encWbi(params: dict, img_key: str, sub_key: str):
             """为请求参数进行 wbi 签名"""
             mixin_key = getMixinKey(img_key + sub_key)
-            curr_time = round(time.time())
-            params['wts'] = curr_time  # 添加 wts 字段
+            params = dict(params)
+            params['wts'] = round(time.time())  # 添加 wts 字段
             params = dict(sorted(params.items()))  # 按照 key 重排参数
             # 过滤 value 中的 "!'()*" 字符
             params: Dict[str, str] = {
@@ -2745,18 +2710,7 @@ class WbiSigna:
             params['w_rid'] = wbi_sign
             return params
 
-        def getWbiKeys() -> tuple[str, str]:
-            """获取最新的 img_key 和 sub_key"""
-            resp = requests.get('https://api.bilibili.com/x/web-interface/nav', headers=self.headers)
-            resp.raise_for_status()
-            json_content = resp.json()
-            img_url: str = json_content['data']['wbi_img']['img_url']
-            sub_url: str = json_content['data']['wbi_img']['sub_url']
-            img_key = img_url.rsplit('/', 1)[1].split('.')[0]
-            sub_key = sub_url.rsplit('/', 1)[1].split('.')[0]
-            return img_key, sub_key
-
-        img_key, sub_key = getWbiKeys()
+        img_key, sub_key = self._get_wbi_keys()
 
         signed_params = encWbi(
             params=data,
@@ -2848,7 +2802,7 @@ class WbiSigna:
             signed_params = self.wbi(params)
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 params=signed_params,
@@ -2953,7 +2907,7 @@ class WbiSigna:
             signed_params = self.wbi(params)
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=url,
                 headers=self.headers,
                 params=signed_params,
@@ -3070,7 +3024,7 @@ class WbiSigna:
             params = self.wbi({"mid": mid})
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 params=params,
@@ -3256,7 +3210,7 @@ class WbiSigna:
                 form_data["emoticonOptions"] = "[object Object]"
 
             # 发送请求
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 url=api_url,
                 headers=self.headers,
                 params=signed_url_params,
@@ -3390,7 +3344,7 @@ class BilibiliLogInRegister:
             api = 'https://passport.bilibili.com/x/passport-login/web/qrcode/generate'
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api,
                 headers=self.headers,
                 verify=self.verify_ssl,
@@ -3519,7 +3473,7 @@ class BilibiliLogInRegister:
 
             api = f'https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key={qrcode_key}'
             log_request("Poll", "GET", api, self.headers)
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api,
                 headers=self.headers,
                 verify=self.verify_ssl,
@@ -3687,7 +3641,7 @@ class ImproveCookies:
                 'Connection': 'keep-alive',
             }
             # 发送 HEAD 请求，与 curl -I 一致
-            response = requests.head(
+            response = Tools.get_http_session().head(
                 'https://www.bilibili.com/',
                 headers=headers,
                 verify=False,  # 忽略证书验证
@@ -3760,7 +3714,7 @@ class ImproveCookies:
         """
         try:
             # 发送API请求获取buvid3
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url='https://api.bilibili.com/x/web-frontend/getbuvid',
                 headers=self.headers,
                 verify=self.verify_ssl,
@@ -3841,7 +3795,7 @@ class ImproveCookies:
 
     def get_buvid_info(self) -> Dict[str, Any]:
         try:
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url="https://api.bilibili.com/x/frontend/finger/spi",
                 headers=self.headers,
                 verify=self.verify_ssl,
@@ -3916,7 +3870,7 @@ class BilibiliApiGeneric:
             api_url = "https://api.live.bilibili.com/room/v1/Area/getList"
 
             # 发送API请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 timeout=10,
@@ -4040,7 +3994,7 @@ class BilibiliApiGeneric:
             }
 
             # 发送GET请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url,
                 params=params,
                 headers=self.headers,
@@ -4180,7 +4134,7 @@ class BilibiliApiGeneric:
                 params["typ"] = typ
 
             # 发送API请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 api_url,
                 headers=self.headers,
                 params=params,
@@ -4327,7 +4281,7 @@ class BilibiliApiGeneric:
 
             try:
                 # 发送API请求
-                response = requests.get(
+                response = Tools.get_http_session().get(
                     "https://api.live.bilibili.com/xlive/app-room/v2/guardTab/topListNew",
                     headers=self.headers,
                     params=params,
@@ -4398,7 +4352,7 @@ class BilibiliApiGeneric:
             }
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 params=params,
@@ -4507,7 +4461,7 @@ class BilibiliApiGeneric:
             params = {"roomid": str(room_id)}
 
             # 发送API请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 api_url,
                 headers=self.headers,
                 params=params,
@@ -4652,11 +4606,12 @@ class BilibiliApiGeneric:
             }
 
             # 发送API请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 api_url,
                 headers=self.headers,
                 params=params,
-                verify=self.verify_ssl
+                verify=self.verify_ssl,
+                timeout=15
             )
 
             # 检查HTTP状态码
@@ -4782,7 +4737,7 @@ class BilibiliApiGeneric:
             params = {"mid": mid}
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api,
                 headers=self.headers,
                 params=params,
@@ -4958,7 +4913,7 @@ class BilibiliApiGeneric:
                     params["ts"] = int(time.time() * 1000)  # 13位时间戳
 
             # 发送API请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 api_url,
                 headers=self.headers,
                 params=params,
@@ -5106,7 +5061,7 @@ class BilibiliApiGeneric:
 
             try:
                 # 发送API请求
-                response = requests.get(
+                response = Tools.get_http_session().get(
                     "https://api.live.bilibili.com/xlive/general-interface/v1/rank/getFansMembersRank",
                     headers=self.headers,
                     params=params,
@@ -5173,7 +5128,7 @@ class BilibiliApiGeneric:
             }
 
             # 发送API请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 api_url,
                 headers=self.headers,
                 params=params,
@@ -5392,7 +5347,7 @@ class BilibiliSpecialApiManager:
             params = {"room_id": room_id}
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 params=params,
@@ -5496,7 +5451,7 @@ class BilibiliSpecialApiManager:
             api_url = "https://api.bilibili.com/x/web-interface/nav"
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 verify=self.verify_ssl,
@@ -5599,7 +5554,7 @@ class BilibiliSpecialApiManager:
             api_url = "https://api.live.bilibili.com/xlive/app-ucenter/v2/schedule/GetReserveList"
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 verify=self.verify_ssl,
@@ -5700,7 +5655,7 @@ class BilibiliSpecialApiManager:
             api_url = "https://api.live.bilibili.com/xlive/app-blink/v1/highlight/getRoomHighlightState"
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 verify=self.verify_ssl,
@@ -5823,7 +5778,7 @@ class BilibiliSpecialApiManager:
             }
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 params=params,
@@ -5942,7 +5897,7 @@ class BilibiliSpecialApiManager:
             }
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 params=params,
@@ -6071,7 +6026,7 @@ class BilibiliSpecialApiManager:
             }
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 params=params,
@@ -6214,7 +6169,7 @@ class BilibiliSpecialApiManager:
                 params['target_id'] = target_id
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 params=params,
@@ -6355,7 +6310,7 @@ class BilibiliSpecialApiManager:
                     params['target_id'] = target_id
 
                 # 发送请求
-                response = requests.get(
+                response = Tools.get_http_session().get(
                     url=api_url,
                     headers=self.headers,
                     params=params,
@@ -6480,7 +6435,7 @@ class BilibiliSpecialApiManager:
             }
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 params=params,
@@ -6766,7 +6721,7 @@ class BilibiliCSRFAuthenticator:
             }
 
             # 发送POST请求
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 url="https://api.live.bilibili.com/xlive/app-ucenter/v2/schedule/CancelReserve",
                 headers=self.headers,
                 data=payload,
@@ -6889,7 +6844,7 @@ class BilibiliCSRFAuthenticator:
             }
 
             # 发送请求
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 url=api,
                 headers=headers,
                 params=params,
@@ -7021,7 +6976,7 @@ class BilibiliCSRFAuthenticator:
             }
 
             # 发送请求
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 verify=self.verify_ssl,
                 url=api,
                 headers=headers,
@@ -7149,7 +7104,7 @@ class BilibiliCSRFAuthenticator:
             }
 
             # 发送请求
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 url=api_url,
                 headers=headers,
                 data=data,
@@ -7271,7 +7226,7 @@ class BilibiliCSRFAuthenticator:
             }
 
             # 发送POST请求
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 url=api_url,
                 data=data,
                 headers=self.headers,
@@ -7428,7 +7383,7 @@ class BilibiliCSRFAuthenticator:
 
             api_url = "https://api.live.bilibili.com/xlive/app-ucenter/v2/schedule/CreateReserve"
 
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 verify=self.verify_ssl,
                 url=api_url,
                 headers=self.headers,
@@ -7562,7 +7517,7 @@ class BilibiliCSRFAuthenticator:
             }
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 params=params,
@@ -7612,7 +7567,7 @@ class BilibiliCSRFAuthenticator:
                     params["offset"] = result["data"].get("offset", "")
 
                     # 发送分页请求
-                    response = requests.get(
+                    response = Tools.get_http_session().get(
                         url=api_url,
                         headers=self.headers,
                         params=params,
@@ -7719,7 +7674,7 @@ class BilibiliCSRFAuthenticator:
             }
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 params=params,
@@ -7849,7 +7804,7 @@ class BilibiliCSRFAuthenticator:
                 # 添加重试机制
                 for attempt in range(max_retries):
                     try:
-                        response = requests.get(
+                        response = Tools.get_http_session().get(
                             api_url,
                             headers=headers,
                             params=params,
@@ -7958,7 +7913,7 @@ class BilibiliCSRFAuthenticator:
             api_url = "https://api.bilibili.com/x/web-interface/nav"
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 verify=self.verify_ssl,
@@ -8061,7 +8016,7 @@ class BilibiliCSRFAuthenticator:
             api_url = "https://api.live.bilibili.com/xlive/web-ucenter/user/get_user_info"
 
             # 发送请求
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url=api_url,
                 headers=self.headers,
                 verify=self.verify_ssl,
@@ -8187,7 +8142,7 @@ class BilibiliCSRFAuthenticator:
             }
 
             # 发送POST请求
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 api_url,
                 headers=headers,
                 data=params,
@@ -8300,7 +8255,7 @@ class BilibiliCSRFAuthenticator:
             }
             query = urllib.parse.urlencode(sorted(params.items()))
             params["sign"] = hashlib.md5((query + appsec).encode("utf-8")).hexdigest()
-            response = requests.get(
+            response = Tools.get_http_session().get(
                 url="https://api.live.bilibili.com/xlive/app-blink/v1/liveVersionInfo/getHomePageLiveVersion",
                 params=params,
                 headers={"User-Agent": "LiveHime/" + fallback[0] + " os/Windows pc_app/livehime"},
@@ -8442,7 +8397,7 @@ class BilibiliCSRFAuthenticator:
             start_data["sign"] = md5_sign
 
             # ---- 发送请求（参数放在 URL 查询字符串中） ----
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 url="https://api.live.bilibili.com/room/v1/Room/startLive",
                 headers=headers,
                 params=start_data,  # 使用 params，数据放在 URL 查询串中
@@ -8565,7 +8520,7 @@ class BilibiliCSRFAuthenticator:
             }
 
             # 发送请求
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 url=api_url,
                 headers=headers,
                 data=data,
@@ -8694,7 +8649,7 @@ class BilibiliCSRFAuthenticator:
             }
 
             # 发送请求
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 api_url,
                 headers=self.headers,
                 data=update_cover_data,
@@ -8838,7 +8793,7 @@ class BilibiliCSRFAuthenticator:
                     body += part
 
             # 发送请求
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 url=api_url,
                 headers=headers,
                 data=body,
@@ -9021,7 +8976,7 @@ class BilibiliCSRFAuthenticator:
 
             api_url = "https://api.live.bilibili.com/msg/send"
 
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 url=api_url,
                 headers=self.headers,
                 data=payload,
@@ -9216,7 +9171,7 @@ class BilibiliCSRFAuthenticator:
 
             api_url = "https://api.live.bilibili.com/xlive/app-ucenter/v1/fansMedal/wear"
 
-            response = requests.post(
+            response = Tools.get_http_session().post(
                 url=api_url,
                 headers=self.headers,
                 data=payload,
@@ -9311,136 +9266,126 @@ class BilibiliCSRFAuthenticator:
             }
 
 
+def _build_user_headers(user_id: Optional[Union[int, str]] = None) -> Optional[Dict[str, str]]:
+    """构建带当前/指定用户 Cookie 的标准请求头"""
+    cookies_res = get_b_u_c_m().get_user_cookies(user_id)
+    if not cookies_res.get("success") or not cookies_res.get("data"):
+        return None
+    return {
+        'User-Agent': _DEFAULT_BROWSER_UA,
+        'cookie': Tools.dict_to_cookie_string(cookies_res['data'])
+    }
+
+
 @lru_cache(maxsize=None)
 def get_w_s_a():
     if get_b_u_c_m().get_default_user_id():
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                          '(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3',
-            'cookie': Tools.dict_to_cookie_string(get_b_u_c_m().get_user_cookies()['data'])
-        }
-        w_s_a = WbiSigna(headers, GlobalVariableOfData.sslVerification)
-    else:
-        w_s_a = None
-    return w_s_a
+        headers = _build_user_headers()
+        if headers:
+            return WbiSigna(headers, GlobalVariableOfData.sslVerification)
+    return None
 
 
 @lru_cache(maxsize=None)
 def get_b_u_c_m():
-    b_u_c_m = BilibiliUserConfigManager(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
-    return b_u_c_m
+    return BilibiliUserConfigManager(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
 
 
 @lru_cache(maxsize=None)
 def get_b_l_i_r():
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                      '(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3'
-    }
-
-    # 初始化API对象
-    b_l_i_r = BilibiliLogInRegister(headers, GlobalVariableOfData.sslVerification)
-    return b_l_i_r
+    headers = {'User-Agent': _DEFAULT_BROWSER_UA}
+    return BilibiliLogInRegister(headers, GlobalVariableOfData.sslVerification)
 
 
 @lru_cache(maxsize=None)
 def get_i_c():
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                      '(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3'
-    }
-
-    # 初始化API对象
-    i_c = ImproveCookies(headers, GlobalVariableOfData.sslVerification)
-    return i_c
+    headers = {'User-Agent': _DEFAULT_BROWSER_UA}
+    return ImproveCookies(headers, GlobalVariableOfData.sslVerification)
 
 
 @lru_cache(maxsize=None)
 def get_b_a_g():
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                      '(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3'
-    }
-
-    # 初始化API对象
-    b_a_g = BilibiliApiGeneric(headers, GlobalVariableOfData.sslVerification)
-    return b_a_g
+    headers = {'User-Agent': _DEFAULT_BROWSER_UA}
+    return BilibiliApiGeneric(headers, GlobalVariableOfData.sslVerification)
 
 
 @lru_cache(maxsize=None)
 def get_b_s_a_m():
     if get_b_u_c_m().get_default_user_id():
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                          '(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3',
-            'cookie': Tools.dict_to_cookie_string(get_b_u_c_m().get_user_cookies()['data'])
-        }
-
-        b_r_m = BilibiliSpecialApiManager(headers, GlobalVariableOfData.sslVerification)
-    else:
-        b_r_m = None
-    return b_r_m
+        headers = _build_user_headers()
+        if headers:
+            return BilibiliSpecialApiManager(headers, GlobalVariableOfData.sslVerification)
+    return None
 
 
 @lru_cache(maxsize=None)
 def get_b_l_d_m():
     if get_b_u_c_m().get_default_user_id():
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                          '(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3',
-            'cookie': Tools.dict_to_cookie_string(get_b_u_c_m().get_user_cookies()['data'])
-        }
-        dm = BiliDanmu(headers)
-    else:
-        dm = None
-    return dm
+        headers = _build_user_headers()
+        if headers:
+            return BiliDanmu(headers)
+    return None
 
 
 @lru_cache(maxsize=None)
 def get_b_csrf_a():
     if get_b_u_c_m().get_default_user_id():
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                          '(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3',
-            'cookie': Tools.dict_to_cookie_string(get_b_u_c_m().get_user_cookies()['data'])
-        }
-
-        b_csrf_a = BilibiliCSRFAuthenticator(headers, GlobalVariableOfData.sslVerification)
-    else:
-        b_csrf_a = None
-    return b_csrf_a
+        headers = _build_user_headers()
+        if headers:
+            return BilibiliCSRFAuthenticator(headers, GlobalVariableOfData.sslVerification)
+    return None
 
 
 @lru_cache(maxsize=None)
 def get_c_d_m():
     # 创建用户常用数据实例
-    c_d_m = CommonDataManager(Path(GlobalVariableOfData.scriptsDataDirpath) / "commonData.json")
-    return c_d_m
+    return CommonDataManager(Path(GlobalVariableOfData.scriptsDataDirpath) / "commonData.json")
+
+
+def _safe_get_user_name(uid: str) -> str:
+    """安全获取用户昵称（失败时回退为 UID:{uid}）"""
+    try:
+        card_res = get_b_a_g().get_bilibili_user_card(uid)
+        if card_res and card_res.get("success"):
+            name = ((card_res.get("data") or {}).get("data") or {}).get("card", {}).get("name")
+            if name:
+                return name
+    except Exception:
+        pass
+    return f"UID:{uid}"
 
 
 @lru_cache(maxsize=None)
 def get_uid_nickname_dict():
-    # 获取 用户数据文件中保存的用户，并在用户过期后删除用户
+    # 获取用户数据文件中保存的用户，仅在 B 站明确返回未登录/过期时移除，避免网络波动误删账号
     uid_nickname_dict = {}
-    """账号字典"""
-    for uid_dict in get_b_u_c_m().get_all_users()["data"]["users"]:
-        uid = uid_dict["user_id"]
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                          '(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3',
-            'cookie': Tools.dict_to_cookie_string(get_b_u_c_m().get_user_cookies(int(uid))["data"])
-        }
+    all_users_res = get_b_u_c_m().get_all_users()
+    users_list = (all_users_res.get("data") or {}).get("users", []) if all_users_res.get("success") else []
+    for uid_dict in users_list:
+        uid = str(uid_dict["user_id"])
+        headers = _build_user_headers(uid)
+        if not headers:
+            continue
         nav_info = BilibiliSpecialApiManager(headers, GlobalVariableOfData.sslVerification).get_nav_info()
-        print(nav_info)
-        is_login = nav_info["success"]
-        if is_login:
-            uid_nickname_dict[get_b_a_g().get_bilibili_user_card(uid)['data']['data']['card']['name']] = uid
+        if nav_info.get("success"):
+            uname = (nav_info.get("data") or {}).get("uname") or _safe_get_user_name(uid)
+            uid_nickname_dict[uname] = uid
         else:
-            log_save(obs.LOG_INFO, f"❌{get_b_a_g().get_bilibili_user_card(uid)['data']['data']['card']['name']}过期")
-            if get_b_u_c_m().get_default_user_id() == uid:
-                get_b_u_c_m().clear_default_user()
-            get_b_u_c_m().delete_user(int(uid))
-    if not get_b_u_c_m().get_user_cookies()["success"]:
+            is_expired = (
+                nav_info.get("api_code") == -101
+                or ((nav_info.get("response_data") or {}).get("data") or {}).get("isLogin") is False
+                or nav_info.get("error") == "用户未登录"
+            )
+            if is_expired:
+                uname = _safe_get_user_name(uid)
+                log_save(obs.LOG_INFO, f"❌{uname}({uid}) 登录已过期，已自动移除")
+                if get_b_u_c_m().get_default_user_id() == uid:
+                    get_b_u_c_m().clear_default_user()
+                get_b_u_c_m().delete_user(uid)
+            else:
+                log_save(obs.LOG_WARNING, f"⚠️账号 {uid} 校验暂时失败({nav_info.get('error', '')})，保留本地配置")
+                uid_nickname_dict[_safe_get_user_name(uid)] = uid
+    if not get_b_u_c_m().get_user_cookies().get("success"):
         uid_nickname_dict['添加或选择一个账号登录'] = '-1'
     log_save(obs.LOG_INFO, f"║║载入账号字典：{uid_nickname_dict}")
     return uid_nickname_dict
@@ -9449,14 +9394,16 @@ def get_uid_nickname_dict():
 @lru_cache(maxsize=None)
 def get_default_user_nickname():
     # 获取 '登录用户' 的昵称
-    if get_b_u_c_m().get_default_user_id():
-        default_user_nickname: Optional[str] = list(get_uid_nickname_dict().keys())[
-            list(get_uid_nickname_dict().values()).index(get_b_u_c_m().get_default_user_id())]
-        """登录用户的昵称，没有登录则为None"""
+    default_uid = get_b_u_c_m().get_default_user_id()
+    if default_uid:
+        uid_map = get_uid_nickname_dict()
+        default_user_nickname: Optional[str] = next(
+            (name for name, uid in uid_map.items() if str(uid) == str(default_uid)),
+            f"UID:{default_uid}"
+        )
         log_save(obs.LOG_INFO, f"║║用户：{default_user_nickname} 已登录")
     else:
-        default_user_nickname: Optional[str] = None
-        """登录用户的昵称，没有登录则为None"""
+        default_user_nickname = None
         log_save(obs.LOG_INFO, f"║║用户：⚠️未登录账号")
     return default_user_nickname
 
@@ -9464,13 +9411,12 @@ def get_default_user_nickname():
 @lru_cache(maxsize=None)
 def get_room_info_old():
     # 获取 '登录用户' 对应的直播间基础信息
-    if get_b_u_c_m().get_default_user_id():
-        room_info_old = get_b_a_g().get_room_info_old(int(get_b_u_c_m().get_default_user_id()))
-        """直播间基础信息"""
+    default_uid = get_b_u_c_m().get_default_user_id()
+    if default_uid:
+        room_info_old = get_b_a_g().get_room_info_old(int(default_uid))
         log_save(obs.LOG_INFO, f"║║登录账户 的 直播间基础信息：{room_info_old}")
     else:
         room_info_old = None
-        """直播间基础信息"""
         log_save(obs.LOG_INFO, f"║║登录账户 的 直播间基础信息：⚠️未登录账号")
     return room_info_old
 
@@ -9479,15 +9425,14 @@ def get_room_info_old():
 def get_room_status():
     # 获取 '登录用户' 的 直播间状态
     if get_b_u_c_m().get_default_user_id():
-        room_status = get_room_info_old()["data"]["roomStatus"]
-        """登录用户的直播间存在状态"""
+        info = get_room_info_old()
+        room_status = (info.get("data") or {}).get("roomStatus") if info and info.get("success") else None
         if room_status:
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播间状态：🈶直播间")
         else:
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播间状态：🈚直播间")
     else:
         room_status = None
-        """登录用户的直播间存在状态"""
         log_save(obs.LOG_INFO, f"║║登录账户 的 直播间状态：⚠️未登录账号")
     return room_status
 
@@ -9497,16 +9442,14 @@ def get_room_id():
     # 获取 '登录用户' 的 直播间id
     if get_b_u_c_m().get_default_user_id():
         if get_room_status():
-            room_id = get_room_info_old()["data"]["roomid"]
-            """登录用户的直播间id"""
+            info = get_room_info_old()
+            room_id = (info.get("data") or {}).get("roomid") if info else None
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播间id：{room_id}")
         else:
             room_id = None
-            """登录用户的直播间id"""
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播间id：⚠️无直播间")
     else:
         room_id = None
-        """登录用户的直播间id"""
         log_save(obs.LOG_INFO, f"║║登录账户 的 直播间id：⚠️未登录账号")
     return room_id
 
@@ -9515,17 +9458,16 @@ def get_room_id():
 def get_room_base_info():
     # 获取 '登录用户' 直播间基本信息
     if get_b_u_c_m().get_default_user_id():
-        if get_room_status():
-            room_base_info = get_b_a_g().get_room_base_info(get_room_id())["data"]
-            """直播间基本信息"""
+        room_id = get_room_id()
+        if get_room_status() and room_id:
+            res = get_b_a_g().get_room_base_info(room_id)
+            room_base_info = res.get("data") if res and res.get("success") else None
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播间基本信息：{room_base_info}")
         else:
             room_base_info = None
-            """直播间基本信息"""
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播间基本信息：⚠️无直播间")
     else:
         room_base_info = None
-        """直播间基本信息"""
         log_save(obs.LOG_INFO, f"║║登录账户 的 直播间基本信息：⚠️未登录账号")
     return room_base_info
 
@@ -9535,29 +9477,29 @@ def get_room_title():
     # 获取 '登录用户' 直播间标题
     if get_b_u_c_m().get_default_user_id():
         if get_room_status():
-            room_title = get_room_base_info()["title"]
-            """登录用户直播间标题"""
+            base_info = get_room_base_info()
+            room_title = base_info.get("title", "") if base_info else ""
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播间标题：{room_title}")
         else:
             room_title = None
-            """登录用户直播间标题"""
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播间标题：⚠️无直播间")
     else:
         room_title = None
-        """登录用户直播间标题"""
         log_save(obs.LOG_INFO, f"║║登录账户 的 直播间标题：⚠️未登录账号")
     return room_title
 
 
 @lru_cache(maxsize=None)
 def get_common_title4number():
-    # 添加当前直播间标题 到 常用直播间标 题配置文件
+    # 添加当前直播间标题 到 常用直播间标题配置文件
     common_title4number = {}
-    """常用直播间标题】{'0': 't1', '1': 't2', '2': 't3',}"""
-    if get_b_u_c_m().get_default_user_id():
+    default_uid = get_b_u_c_m().get_default_user_id()
+    if default_uid:
         if get_room_status():
-            get_c_d_m().add_data(get_b_u_c_m().get_default_user_id(), "title", get_room_title())
-            for number, commonTitle in enumerate(get_c_d_m().get_data(get_b_u_c_m().get_default_user_id(), "title")):
+            current_title = get_room_title()
+            if current_title:
+                get_c_d_m().add_data(default_uid, "title", current_title)
+            for number, commonTitle in enumerate(get_c_d_m().get_data(default_uid, "title")):
                 common_title4number[commonTitle] = str(number)
             log_save(obs.LOG_INFO, f"║║登录账户 的 常用直播间标题：{common_title4number}")
         else:
@@ -9569,21 +9511,20 @@ def get_common_title4number():
 
 @lru_cache(maxsize=None)
 def get_room_news():
-    # 获取 直播间公告
-    if get_b_u_c_m().get_default_user_id():
-        if get_room_status():
-            room_news = get_b_s_a_m().get_room_news(int(get_b_u_c_m().get_default_user_id()),
-                                                    get_b_s_a_m().get_room_highlight_info()["data"]["room_id"])["data"][
-                "content"]
-            """直播间公告"""
+    # 获取 直播间公告（直接复用缓存的 get_room_id，减少一次 HTTP 请求）
+    default_uid = get_b_u_c_m().get_default_user_id()
+    if default_uid:
+        room_id = get_room_id()
+        b_s_a_m = get_b_s_a_m()
+        if get_room_status() and room_id and b_s_a_m:
+            news_res = b_s_a_m.get_room_news(int(default_uid), room_id)
+            room_news = (news_res.get("data") or {}).get("content", "") if news_res and news_res.get("success") else ""
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播间公告：{room_news}")
         else:
             room_news = None
-            """直播间公告"""
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播间公告：⚠️无直播间")
     else:
         room_news = None
-        """直播间公告"""
         log_save(obs.LOG_INFO, f"║║登录账户 的 直播间公告：⚠️未登录账号")
     return room_news
 
@@ -9593,21 +9534,23 @@ def get_area():
     # 获取 '登录用户' 直播间的分区
     if get_b_u_c_m().get_default_user_id():
         if get_room_status():
-            area = {
-                "parent_area_id": str(get_room_base_info()["parent_area_id"]),
-                "parent_area_name": get_room_base_info()["parent_area_name"],
-                "area_id": str(get_room_base_info()["area_id"]),
-                "area_name": get_room_base_info()["area_name"],
-            }
-            """登录用户的直播间分区】{"parent_area_id": 3, "parent_area_name": "手游", "area_id": 255, "area_name": "明日方舟"}"""
-            log_save(obs.LOG_INFO, f"║║登录账户 的 直播间分区数据：{area}")
+            base_info = get_room_base_info()
+            if base_info and base_info.get("parent_area_id"):
+                area = {
+                    "parent_area_id": str(base_info["parent_area_id"]),
+                    "parent_area_name": base_info.get("parent_area_name", ""),
+                    "area_id": str(base_info.get("area_id", "-1")),
+                    "area_name": base_info.get("area_name", ""),
+                }
+                log_save(obs.LOG_INFO, f"║║登录账户 的 直播间分区数据：{area}")
+            else:
+                area = None
+                log_save(obs.LOG_INFO, f"║║登录账户 的 直播间分区数据：⚠️未设置分区")
         else:
             area = None
-            """登录用户的直播间分区】{"parent_area_id": 3, "parent_area_name": "手游", "area_id": 255, "area_name": "明日方舟"}"""
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播间分区数据：⚠️无直播间")
     else:
         area = None
-        """登录用户的直播间分区】{"parent_area_id": 3, "parent_area_name": "手游", "area_id": 255, "area_name": "明日方舟"}"""
         log_save(obs.LOG_INFO, f"║║登录账户 的 直播间分区数据：⚠️未登录账号")
     return area
 
@@ -9616,17 +9559,16 @@ def get_area():
 def get_common_areas():
     # 获取 '登录用户' 直播间 常用分区信息
     if get_b_u_c_m().get_default_user_id():
-        if get_room_status():
-            common_areas = get_b_a_g().get_anchor_common_areas(get_room_id())["data"]
-            """获取 '登录用户' 直播间 常用分区信息】[{"id": "255", "name": "明日方舟", "parent_id": "3", "parent_name": "手游",}, ]"""
+        room_id = get_room_id()
+        if get_room_status() and room_id:
+            res = get_b_a_g().get_anchor_common_areas(room_id)
+            common_areas = res.get("data") if res and res.get("success") else None
             log_save(obs.LOG_INFO, f"║║登录账户 的 常用分区信息：{common_areas}")
         else:
             common_areas = None
-            """获取 '登录用户' 直播间 常用分区信息】[{"id": "255", "name": "明日方舟", "parent_id": "3", "parent_name": "手游",}, ]"""
             log_save(obs.LOG_INFO, f"║║登录账户 的 常用分区信息：⚠️无直播间")
     else:
         common_areas = None
-        """获取 '登录用户' 直播间 常用分区信息】[{"id": "255", "name": "明日方舟", "parent_id": "3", "parent_name": "手游",}, ]"""
         log_save(obs.LOG_INFO, f"║║登录账户 的 常用分区信息：⚠️未登录账号")
     return common_areas
 
@@ -9635,11 +9577,11 @@ def get_common_areas():
 def get_common_area_id_dict_str4common_area_name_dict_str():
     # 获取 '登录用户' 常用直播间分区字典
     common_area_id_dict_str4common_area_name_dict_str = {}
-    """登录用户的常用直播间分区字典】{'{parent_id: id}': '{parent_name: name}', }"""
     if get_b_u_c_m().get_default_user_id():
         if get_room_status():
-            if get_common_areas():
-                for common_area in get_common_areas():
+            common_areas = get_common_areas()
+            if common_areas:
+                for common_area in common_areas:
                     common_area_id = json.dumps({common_area['parent_id']: common_area['id']}, ensure_ascii=False)
                     common_area_name = json.dumps({common_area['parent_name']: common_area['name']}, ensure_ascii=False)
                     common_area_id_dict_str4common_area_name_dict_str[common_area_name] = common_area_id
@@ -9658,14 +9600,13 @@ def get_common_area_id_dict_str4common_area_name_dict_str():
 
 @lru_cache(maxsize=None)
 def get_area_obj_data_list():
-    # 获取 B站直播分区信息
+    # 获取 B站直播分区信息（仅输出摘要，避免将 150KB 原始 JSON 写入日志）
     if get_b_u_c_m().get_default_user_id():
         area_obj_data_list = get_b_a_g().get_area_obj_list()
-        """B站直播分区信息"""
-        log_save(obs.LOG_INFO, f"║║获取B站直播分区信息：{area_obj_data_list}")
+        parent_count = len(area_obj_data_list.get("data") or []) if isinstance(area_obj_data_list, dict) else 0
+        log_save(obs.LOG_INFO, f"║║获取B站直播分区信息：success={bool(area_obj_data_list and area_obj_data_list.get('success'))}，共 {parent_count} 个一级分区")
     else:
         area_obj_data_list = None
-        """B站直播分区信息"""
         log_save(obs.LOG_INFO, f"║║获取B站直播分区信息：⚠️未登录账号")
     return area_obj_data_list
 
@@ -9674,12 +9615,12 @@ def get_area_obj_data_list():
 def get_parent_live_area_name4parent_live_area_id():
     # 获取 直播间父分区数据
     parent_live_area_name4parent_live_area_id = {}
-    """直播间父分区数据"""
     if get_b_u_c_m().get_default_user_id():
         if get_room_status():
-            for AreaObjData in get_area_obj_data_list()['data']:
+            area_list_res = get_area_obj_data_list()
+            for AreaObjData in (area_list_res.get("data") or []) if area_list_res else []:
                 parent_live_area_name4parent_live_area_id[AreaObjData["name"]] = str(AreaObjData["id"])
-            if not get_area():
+            if not get_area() or not parent_live_area_name4parent_live_area_id:
                 parent_live_area_name4parent_live_area_id |= {"请选择一级分区": "-1"}
             log_save(obs.LOG_INFO, f"║║获取 直播间父分区数据：{parent_live_area_name4parent_live_area_id}")
         else:
@@ -9695,22 +9636,24 @@ def get_parent_live_area_name4parent_live_area_id():
 def get_sub_live_area_name4sub_live_area_id():
     # 获取 登录账户 的 直播间父分区 对应的 直播间子分区数据
     sub_live_area_name4sub_live_area_id = {}
-    """登录账户 的 直播间父分区 对应的 直播间子分区数据"""
     if get_b_u_c_m().get_default_user_id():
         if get_room_status():
-            if get_area():
-                for AreaObjData in get_area_obj_data_list()["data"]:
-                    if str(get_area()["parent_area_id"]) == str(AreaObjData["id"]):
-                        for subAreaObj in AreaObjData["list"]:
+            current_area = get_area()
+            area_list_res = get_area_obj_data_list()
+            if current_area and area_list_res and area_list_res.get("data"):
+                target_parent_id = str(current_area["parent_area_id"])
+                for AreaObjData in area_list_res["data"]:
+                    if target_parent_id == str(AreaObjData["id"]):
+                        for subAreaObj in AreaObjData.get("list", []):
                             sub_live_area_name4sub_live_area_id[subAreaObj["name"]] = str(subAreaObj["id"])
                         break
-            else:
+            if not sub_live_area_name4sub_live_area_id:
                 sub_live_area_name4sub_live_area_id = {"请选择一级分区": "-1"}
         else:
             sub_live_area_name4sub_live_area_id = {'⚠️无直播间': "-1"}
     else:
         sub_live_area_name4sub_live_area_id = {"⚠️未登录账号": "-1"}
-    log_save(obs.LOG_INFO, f"║║获取 直播间父分区 对应的 直播间子分区数据：{sub_live_area_name4sub_live_area_id}")
+    log_save(obs.LOG_INFO, f"║║获取 直播间父分区 对应的 直播间子分区数据：共 {len(sub_live_area_name4sub_live_area_id)} 个子分区")
     return sub_live_area_name4sub_live_area_id
 
 
@@ -9719,19 +9662,17 @@ def get_live_status():
     # 获取 '登录用户' 的 直播状态
     if get_b_u_c_m().get_default_user_id():
         if get_room_status():
-            live_status = get_room_info_old()["data"]["liveStatus"]
-            """登录用户的直播状态】0：未开播 1：直播中"""
+            info = get_room_info_old()
+            live_status = (info.get("data") or {}).get("liveStatus") if info else None
             if live_status:
                 log_save(obs.LOG_INFO, f"║║登录账户 的 直播状态：直播中👌")
             else:
                 log_save(obs.LOG_INFO, f"║║登录账户 的 直播状态：未开播🙌")
         else:
             live_status = None
-            """登录用户的直播状态】0：未开播 1：直播中"""
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播状态：⚠️无直播间")
     else:
         live_status = None
-        """登录用户的直播状态】0：未开播 1：直播中"""
         log_save(obs.LOG_INFO, f"║║登录账户 的 直播状态：⚠️未登录账号")
     return live_status
 
@@ -9740,17 +9681,16 @@ def get_live_status():
 def get_reserve_list():
     # 登录用户的直播预约列表信息
     if get_b_u_c_m().get_default_user_id():
-        if get_room_status():
-            reserve_list = get_b_s_a_m().get_reserve_list()["data"]["list"]
-            """获取 '登录用户' 的 直播预约列表信息"""
+        b_s_a_m = get_b_s_a_m()
+        if get_room_status() and b_s_a_m:
+            res = b_s_a_m.get_reserve_list()
+            reserve_list = (res.get("data") or {}).get("list") if res and res.get("success") else None
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播预约列表信息：{reserve_list}")
         else:
             reserve_list = None
-            """获取 '登录用户' 的 直播预约列表信息"""
             log_save(obs.LOG_INFO, f"║║登录账户 的 直播预约列表信息：⚠️无直播间")
     else:
         reserve_list = None
-        """获取 '登录用户' 的 直播预约列表信息"""
         log_save(obs.LOG_INFO, f"║║登录账户 的 直播预约列表信息：⚠️未登录账号")
     return reserve_list
 
@@ -9759,16 +9699,16 @@ def get_reserve_list():
 def get_reserve_name4reserve_sid():
     # 登录用户的直播预约字典
     reserve_name4reserve_sid = {}
-    """获取 '登录用户' 的 直播预约字典"""
     if get_b_u_c_m().get_default_user_id():
         if get_room_status():
-            if get_reserve_list():
-                for reserve in get_reserve_list():
+            reserve_list = get_reserve_list()
+            if reserve_list:
+                for reserve in reserve_list:
                     reserve_sid = str(reserve['reserve_info']['sid'])
                     reserve_name = reserve['reserve_info']['name']
                     reserve_time = datetime.fromtimestamp(reserve['reserve_info']['live_plan_start_time'])
                     reserve_name4reserve_sid[f"{reserve_name}|{reserve_time}"] = reserve_sid
-                    log_save(obs.LOG_INFO, f"║║登录账户 的 直播预约：{(list(reserve_name4reserve_sid.keys()))}")
+                log_save(obs.LOG_INFO, f"║║登录账户 的 直播预约：{list(reserve_name4reserve_sid.keys())}")
             else:
                 reserve_name4reserve_sid = {"无直播预约": "-1"}
         else:
@@ -9786,74 +9726,99 @@ def get_common_danmu_setting():
     弹幕客户端创建数/弹幕客户端创建间隔/是否显示进房消息/是否显示粉丝徽章/是否显示其他的粉丝徽章/是否显示未点亮的粉丝徽章/换行显示/是否标记管理员，is_admin不受影响/是否显示时间/防重复的缓存条数/防重复的缓存时长/头像大小/粉丝勋章文字大小/内容文字大小/时间文字大小
     """
     danmu_setting_list = []
-    if get_b_u_c_m().get_default_user_id():
-        danmu_client_creations_number = get_c_d_m().get_data(get_b_u_c_m().get_default_user_id(), "danmuSetting")
+    default_uid = get_b_u_c_m().get_default_user_id()
+    if default_uid:
+        danmu_client_creations_number = get_c_d_m().get_data(default_uid, "danmuSetting")
         if not danmu_client_creations_number:
             setting = "20/300/1/1/1/1/1/0/0/20/3/16/14/14/14"
-            get_c_d_m().add_data(get_b_u_c_m().get_default_user_id(), "danmuSetting", setting, 1)
-        danmu_setting_list = [int(item) for item in
-                              get_c_d_m().get_data(get_b_u_c_m().get_default_user_id(), "danmuSetting")[0].split("/")]
+            get_c_d_m().add_data(default_uid, "danmuSetting", setting, 1)
+            danmu_client_creations_number = [setting]
+        danmu_setting_list = [int(item) for item in danmu_client_creations_number[0].split("/")]
     return danmu_setting_list
 
 
 @lru_cache(maxsize=None)
 def get_common_danmu_roomid_dict():
     danmu_roomid_uname_dict = {}
-    if get_b_u_c_m().get_default_user_id():
-        common_danmu_roomid = get_c_d_m().get_data(get_b_u_c_m().get_default_user_id(), "danmuRoomid")
+    default_uid = get_b_u_c_m().get_default_user_id()
+    if default_uid:
+        common_danmu_roomid = get_c_d_m().get_data(default_uid, "danmuRoomid")
+        own_room_id = get_room_id()
         if common_danmu_roomid:
             for danmu_roomid in common_danmu_roomid:
-                danmu_roomid_uname_dict[get_b_a_g().get_room_base_info(int(danmu_roomid))["data"]['uname']] = str(
-                    danmu_roomid)
+                rid_str = str(danmu_roomid)
+                if own_room_id and rid_str == str(own_room_id):
+                    base_info = get_room_base_info()
+                else:
+                    res = get_b_a_g().get_room_base_info(int(danmu_roomid))
+                    base_info = res.get("data") if res and res.get("success") else None
+                uname = (base_info or {}).get("uname") or f"直播间:{rid_str}"
+                danmu_roomid_uname_dict[uname] = rid_str
         else:
-            if get_room_status():
-                get_c_d_m().add_data(get_b_u_c_m().get_default_user_id(), "danmuRoomid", str(get_room_id()), 99)
-                danmu_roomid_uname_dict[get_b_a_g().get_room_base_info(int(get_room_id()))["data"]['uname']] = str(
-                    get_room_id())
+            if get_room_status() and own_room_id:
+                get_c_d_m().add_data(default_uid, "danmuRoomid", str(own_room_id), 99)
+                base_info = get_room_base_info()
+                uname = (base_info or {}).get("uname") or f"直播间:{own_room_id}"
+                danmu_roomid_uname_dict[uname] = str(own_room_id)
     return danmu_roomid_uname_dict
 
 
 @lru_cache(maxsize=None)
 def get_common_danmu_web_socket_server_prot():
-    danmu_web_socket_server_prot = get_c_d_m().get_data(get_b_u_c_m().get_default_user_id(), "danmuWssProt")
+    default_uid = get_b_u_c_m().get_default_user_id()
+    if not default_uid:
+        return "8765"
+    danmu_web_socket_server_prot = get_c_d_m().get_data(default_uid, "danmuWssProt")
     if not danmu_web_socket_server_prot:
-        get_c_d_m().add_data(get_b_u_c_m().get_default_user_id(), "danmuWssProt", "8765", 1)
-    return get_c_d_m().get_data(get_b_u_c_m().get_default_user_id(), "danmuWssProt")[0]
+        get_c_d_m().add_data(default_uid, "danmuWssProt", "8765", 1)
+        return "8765"
+    return danmu_web_socket_server_prot[0]
 
 
 @lru_cache(maxsize=None)
 def get_common_danmu_own_big_expression():
     danmu_own_big_expression_dict = {}
     own_big_expression = Path(GlobalVariableOfData.scriptsDataDirpath / "img/own")
-    Path(own_big_expression).mkdir(parents=True, exist_ok=True)
+    own_big_expression.mkdir(parents=True, exist_ok=True)
     image_extensions = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.webp', '.svg'}
     image_files = Tools.list_files_by_extension(str(own_big_expression), image_extensions)
     for image_file in image_files:
-        danmu_own_big_expression_dict[image_file.split(".")[0]] = str(own_big_expression / image_file)
-    get_c_d_m().add_data(get_b_u_c_m().get_default_user_id(), "danmuOwnImg",
-                         json.dumps(danmu_own_big_expression_dict, ensure_ascii=False), 1)
-    return json.loads(get_c_d_m().get_data(get_b_u_c_m().get_default_user_id(), "danmuOwnImg")[0])
+        danmu_own_big_expression_dict[Path(image_file).stem] = str(own_big_expression / image_file)
+    default_uid = get_b_u_c_m().get_default_user_id()
+    if default_uid:
+        get_c_d_m().add_data(default_uid, "danmuOwnImg",
+                             json.dumps(danmu_own_big_expression_dict, ensure_ascii=False), 1)
+    return danmu_own_big_expression_dict
 
 
 @lru_cache(maxsize=None)
 def get_common_danmu_web_css():
-    danmu_web_css = get_c_d_m().get_data(get_b_u_c_m().get_default_user_id(), "danmuWebCss")
+    default_css = "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }"
+    default_uid = get_b_u_c_m().get_default_user_id()
+    if not default_uid:
+        return default_css
+    danmu_web_css = get_c_d_m().get_data(default_uid, "danmuWebCss")
     if not danmu_web_css:
-        get_c_d_m().add_data(
-            get_b_u_c_m().get_default_user_id(),
-            "danmuWebCss",
-            "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }",
-            1
-        )
-    return get_c_d_m().get_data(get_b_u_c_m().get_default_user_id(), "danmuWebCss")[0]
+        get_c_d_m().add_data(default_uid, "danmuWebCss", default_css, 1)
+        return default_css
+    return danmu_web_css[0]
 
 
 @lru_cache(maxsize=None)
 def get_common_danmu_emoticons():
     danmu_emoticons_dict = {}
-    for emoji in \
-    get_b_s_a_m().get_room_emoticons(int(str(list(get_common_danmu_roomid_dict().values())[0])))["data"]["data"][0][
-        "emoticons"]:
+    b_s_a_m = get_b_s_a_m()
+    room_dict = get_common_danmu_roomid_dict()
+    if not b_s_a_m or not room_dict:
+        return danmu_emoticons_dict
+    first_room_id = int(str(next(iter(room_dict.values()))))
+    res = b_s_a_m.get_room_emoticons(first_room_id)
+    if not res or not res.get("success"):
+        return danmu_emoticons_dict
+    pkg_list = (res.get("data") or {}).get("data") or []
+    if not pkg_list:
+        return danmu_emoticons_dict
+    for emoji in pkg_list[0].get("emoticons") or []:
         danmu_emoticons_dict[emoji["emoji"]] = json.dumps(emoji, ensure_ascii=False)
     return danmu_emoticons_dict
 
@@ -9865,29 +9830,37 @@ def get_common_script_setting():
     """
     script_setting_list = []
     if get_b_u_c_m().get_default_user_id():
-        danmu_client_creations_number = get_c_d_m().get_data("system", "scriptSetting")
-        if not danmu_client_creations_number:
+        script_setting_data = get_c_d_m().get_data("system", "scriptSetting")
+        if not script_setting_data:
             setting = "0/0/0/0"
             get_c_d_m().add_data("system", "scriptSetting", setting, 1)
-        script_setting_list = [int(item) for item in get_c_d_m().get_data("system", "scriptSetting")[0].split("/")]
+            script_setting_data = [setting]
+        script_setting_list = [int(item) for item in script_setting_data[0].split("/")]
     return script_setting_list
 
 
 @lru_cache(maxsize=None)
 def get_common_widget_visibility() -> dict[str, int]:
     widget_visibility_dict = {}
-    widget_visibility_setting = get_c_d_m().get_data(get_b_u_c_m().get_default_user_id(), "widgetVisibility")
+    default_uid = get_b_u_c_m().get_default_user_id()
+    if not default_uid:
+        return widget_visibility_dict
+    widget_visibility_setting = get_c_d_m().get_data(default_uid, "widgetVisibility")
     if not widget_visibility_setting:
-        widget_visibility_dict_ = json.dumps({}, ensure_ascii=False)
-        get_c_d_m().add_data(get_b_u_c_m().get_default_user_id(), "widgetVisibility", widget_visibility_dict_, 1)
-    widget_visibility_dict_list = get_c_d_m().get_data(get_b_u_c_m().get_default_user_id(), "widgetVisibility")
-    for widget_visibility in json.loads(widget_visibility_dict_list[0]):
-        widget_visibility_dict[widget_visibility] = int(json.loads(widget_visibility_dict_list[0])[widget_visibility])
+        get_c_d_m().add_data(default_uid, "widgetVisibility", "{}", 1)
+        return widget_visibility_dict
+    try:
+        parsed = json.loads(widget_visibility_setting[0])
+    except Exception:
+        return widget_visibility_dict
+    if isinstance(parsed, dict):
+        for key, val in parsed.items():
+            widget_visibility_dict[key] = int(val)
     return widget_visibility_dict
 
 
 def clear_cache():
-    # 清除函数缓存
+    # 清除函数缓存（包含 get_b_csrf_a，避免切换/登录账号后继续使用旧认证器）
     get_w_s_a.cache_clear()
     get_b_u_c_m.cache_clear()
     get_b_a_g.cache_clear()
@@ -9895,6 +9868,7 @@ def clear_cache():
     get_i_c.cache_clear()
     get_b_l_d_m.cache_clear()
     get_b_s_a_m.cache_clear()
+    get_b_csrf_a.cache_clear()
     get_c_d_m.cache_clear()
     get_uid_nickname_dict.cache_clear()
     get_default_user_nickname.cache_clear()
@@ -9939,6 +9913,8 @@ class GlobalVariableOfData:
     """定义了一些全局变量"""
     ws_server = None
     cdm = None
+    _danmu_loop: Optional[asyncio.AbstractEventLoop] = None
+    browserSource = None
     props_dict: Dict[str, Any] = {}
     """属性集字典"""
     causeOfTheFrontDeskIncident = ""
@@ -9951,15 +9927,21 @@ class GlobalVariableOfData:
     """控件加载顺序"""
     isScript_propertiesIs: bool = False  # Script_properties()被调用
     """是否允许Script_properties()被调用"""
-    script_settings: bool = None  # #脚本的所有设定属性集
+    script_settings: Any = None  # #脚本的所有设定属性集
     """脚本的所有设定属性集"""
 
-    logRecording: str = ""  # #日志记录的文本
+    _log_lines: List[str] = []
+    _log_lock = threading.Lock()
+    _log_max_lines: int = 10000
+    logRecording: str = ""  # #兼容保留字段，实际日志通过 _log_lines O(1) 缓存
     """日志记录的文本"""
     networkConnectionStatus: bool = False  # #网络连接状态
     """网络连接状态"""
     sslVerification: bool = True
     """SSL验证"""
+    _network_checked_at: float = 0.0
+    _network_check_ttl: float = 300.0
+    _dirs_initialized: bool = False
 
     # 文件配置类-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
     scriptsDataDirpath: Optional[Path] = None  # #脚本所在目录，末尾带/
@@ -9988,10 +9970,24 @@ class GlobalVariableOfData:
     """弹幕运行标志"""
     danmu_run_status = False
     """弹幕运行状态"""
+    _danmu_log_lines: List[str] = []
     danmuLog: str = ''
     """弹幕日志"""
     danmuLogDir: Optional[Path] = None
     """日志文件文件夹"""
+
+    @classmethod
+    def get_log_recording(cls) -> str:
+        with cls._log_lock:
+            if cls._log_lines:
+                return "\n".join(cls._log_lines) + "\n"
+            return cls.logRecording
+
+    @classmethod
+    def get_danmu_log_recording(cls) -> str:
+        if cls._danmu_log_lines:
+            return "\n".join(cls._danmu_log_lines) + "\n"
+        return cls.danmuLog
 
 
 class ExplanatoryDictionary:
@@ -10090,7 +10086,7 @@ class ExplanatoryDictionary:
 
 def log_save(log_level, log_str: str) -> None:
     """
-    输出并保存日志
+    输出并保存日志（线程安全 O(1) 缓冲，避免长字符串 += 性能退化与无限内存增长）
     Args:
         log_level: 日志等级
 
@@ -10103,9 +10099,13 @@ def log_save(log_level, log_str: str) -> None:
     """
     now: datetime = datetime.now()
     formatted: str = now.strftime("%Y/%m/%d %H:%M:%S")
-    log_text: str = f"{script_version} 【{formatted}】【{ExplanatoryDictionary.log_type[log_level]}】 \t{log_str}"
+    level_name: str = ExplanatoryDictionary.log_type.get(log_level, str(log_level))
+    log_text: str = f"{script_version} 【{formatted}】【{level_name}】 \t{log_str}"
     obs.script_log(log_level, log_str)
-    GlobalVariableOfData.logRecording += log_text + "\n"
+    with GlobalVariableOfData._log_lock:
+        GlobalVariableOfData._log_lines.append(log_text)
+        if len(GlobalVariableOfData._log_lines) > GlobalVariableOfData._log_max_lines:
+            del GlobalVariableOfData._log_lines[:len(GlobalVariableOfData._log_lines) - GlobalVariableOfData._log_max_lines]
 
 
 @dataclass
@@ -10132,164 +10132,110 @@ class ControlBase:
     """📵控件变动是否触发钩子函数"""
 
 
+class _ControlManagerBase:
+    """通用控件管理器基类，统一 CheckBox/DigitalDisplay/TextBox/Button/ComboBox/PathBox/Group 的增删查逻辑"""
+    _control_cls: Any = ControlBase
+    _label: str = "控件"
+
+    def __init__(self, on_change: Optional[Callable[[], None]] = None):
+        self._controls: Dict[str, Any] = {}
+        self._loading_order: List[Any] = []
+        self._on_change = on_change
+
+    def _notify_change(self):
+        if self._on_change is not None:
+            self._on_change()
+
+    def add(self, name: str, **kwargs):
+        if name in self._controls:
+            raise ValueError(f"{self._label} '{name}' 已存在")
+        if "Name" not in kwargs:
+            kwargs["Name"] = name
+        control = self._control_cls(**kwargs)
+        self._controls[name] = control
+        self._loading_order.append(control)
+        setattr(self, name, control)
+        self._notify_change()
+        return control
+
+    def get(self, name: str):
+        return self._controls.get(name)
+
+    def remove(self, name: str) -> bool:
+        if name in self._controls:
+            control = self._controls.pop(name)
+            if hasattr(self, name):
+                delattr(self, name)
+            if control in self._loading_order:
+                self._loading_order.remove(control)
+            self._notify_change()
+            return True
+        return False
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._controls.values())
+
+    def __len__(self) -> int:
+        return len(self._controls)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._controls
+
+    def get_loading_order(self) -> List[Any]:
+        return sorted(self._loading_order, key=lambda c: c.Number)
+
+
 class Widget:
     """表单管理器，管理所有控件"""
 
-    class CheckBoxPs:
+    class CheckBoxPs(_ControlManagerBase):
         """复选框控件管理器"""
+        _label = "复选框"
 
         @dataclass
         class CheckBoxP(ControlBase):
             """复选框控件实例"""
             ControlType: str = "CheckBox"
-            """📵复选框的控件类型为 CheckBox"""
             Bool: bool = False
-            """复选框的选中状态"""
 
             def __repr__(self) -> str:
-                type_name = "未知类复选框"
-                return f"<CheckBoxP Name='{self.Name}' Number={self.Number} Type='{type_name}' Bool={self.Bool}>"
+                return f"<CheckBoxP Name='{self.Name}' Number={self.Number} Type='复选框' Bool={self.Bool}>"
 
-        def __init__(self):
-            self._controls: Dict[str, Widget.CheckBoxPs.CheckBoxP] = {}
-            self._loading_order: List[Widget.CheckBoxPs.CheckBoxP] = []
+        _control_cls = CheckBoxP
 
-        def add(self, name: str, **kwargs) -> CheckBoxP:
-            """添加复选框控件"""
-            if name in self._controls:
-                raise ValueError(f"复选框 '{name}' 已存在")
-            # 确保Name属性设置正确
-            if "Name" not in kwargs:
-                kwargs["Name"] = name
-            control = Widget.CheckBoxPs.CheckBoxP(**kwargs)
-            self._controls[name] = control
-            self._loading_order.append(control)
-            setattr(self, name, control)
-            return control
-
-        def get(self, name: str) -> Optional[CheckBoxP]:
-            """获取复选框控件"""
-            return self._controls.get(name)
-
-        def remove(self, name: str) -> bool:
-            """移除复选框控件"""
-            if name in self._controls:
-                control = self._controls.pop(name)
-                if hasattr(self, name):
-                    delattr(self, name)
-                if control in self._loading_order:
-                    self._loading_order.remove(control)
-                return True
-            return False
-
-        def __iter__(self) -> Iterator[CheckBoxP]:
-            """迭代所有复选框控件"""
-            return iter(self._controls.values())
-
-        def __len__(self) -> int:
-            """复选框控件数量"""
-            return len(self._controls)
-
-        def __contains__(self, name: str) -> bool:
-            """检查复选框控件是否存在"""
-            return name in self._controls
-
-        def get_loading_order(self) -> List[CheckBoxP]:
-            """获取按载入次序排序的复选框控件列表"""
-            return sorted(self._loading_order, key=lambda c: c.Number)
-
-    class DigitalDisplayPs:
+    class DigitalDisplayPs(_ControlManagerBase):
         """数字框控件管理器"""
+        _label = "数字框"
 
         @dataclass
         class DigitalDisplayP(ControlBase):
             """数字框控件实例"""
             ControlType: str = "DigitalDisplay"
-            """📵数字框的控件类型为 PathBox"""
             Type: Literal["ThereIsASlider", "NoSlider"] = ""
-            """📵数字框的类型"""
             Value: int = 0
-            """数字框显示的数值"""
             Suffix: str = ""
-            """数字框显示的数值的单位"""
             Min: int = 0
-            """数字框显示的数值的最小值"""
             Max: int = 0
-            """数字框显示的数值的最大值"""
             Step: int = 0
-            """数字框显示的步长"""
 
             def __repr__(self) -> str:
                 type_name = "滑块数字框" if self.Type == "ThereIsASlider" else "普通数字框"
                 return f"<DigitalDisplayP Name='{self.Name}' Number={self.Number} Type='{type_name}' Min={self.Min} Max={self.Max}>"
 
-        def __init__(self):
-            self._controls: Dict[str, Widget.DigitalDisplayPs.DigitalDisplayP] = {}
-            self._loading_order: List[Widget.DigitalDisplayPs.DigitalDisplayP] = []
+        _control_cls = DigitalDisplayP
 
-        def add(self, name: str, **kwargs) -> DigitalDisplayP:
-            """添加数字框控件"""
-            if name in self._controls:
-                raise ValueError(f"数字框 '{name}' 已存在")
-            # 确保Name属性设置正确
-            if "Name" not in kwargs:
-                kwargs["Name"] = name
-            control = Widget.DigitalDisplayPs.DigitalDisplayP(**kwargs)
-            self._controls[name] = control
-            self._loading_order.append(control)
-            setattr(self, name, control)
-            return control
-
-        def get(self, name: str) -> Optional[DigitalDisplayP]:
-            """获取数字框控件"""
-            return self._controls.get(name)
-
-        def remove(self, name: str) -> bool:
-            """移除数字框控件"""
-            if name in self._controls:
-                control = self._controls.pop(name)
-                if hasattr(self, name):
-                    delattr(self, name)
-                if control in self._loading_order:
-                    self._loading_order.remove(control)
-                return True
-            return False
-
-        def __iter__(self) -> Iterator[DigitalDisplayP]:
-            """迭代所有数字框控件"""
-            return iter(self._controls.values())
-
-        def __len__(self) -> int:
-            """数字框控件数量"""
-            return len(self._controls)
-
-        def __contains__(self, name: str) -> bool:
-            """检查数字框控件是否存在"""
-            return name in self._controls
-
-        def get_loading_order(self) -> List[DigitalDisplayP]:
-            """获取按载入次序排序的数字框控件列表"""
-            return sorted(self._loading_order, key=lambda c: c.Number)
-
-    class TextBoxPs:
+    class TextBoxPs(_ControlManagerBase):
         """文本框控件管理器"""
+        _label = "文本框"
 
         @dataclass
         class TextBoxP(ControlBase):
             """文本框控件实例"""
             ControlType: str = "TextBox"
-            """📵文本框的控件类型为 TextBox"""
-            Type: Optional[int] = None  # 文本框类型
-            """📵文本框的类型"""
+            Type: Optional[int] = None
             LongDescription: str = ""
-            """📵长描述"""
             Text: str = ""
-            """文本框显示的文字"""
-            InfoType: Any = obs.OBS_TEXT_INFO_NORMAL  # 信息类型
-            """
-            文本框中文字的警告类型
-            obs.OBS_TEXT_INFO_NORMAL, obs.OBS_TEXT_INFO_WARNING, obs.OBS_TEXT_INFO_ERROR
-            """
+            InfoType: Any = obs.OBS_TEXT_INFO_NORMAL
 
             def __repr__(self) -> str:
                 type_name = "未知类文本框"
@@ -10303,68 +10249,19 @@ class Widget:
                     type_name = "只读信息文本"
                 return f"<TextBoxP Name='{self.Name}' Number={self.Number} Type='{type_name}' Text='{self.Text}'>"
 
-        def __init__(self):
-            self._controls: Dict[str, Widget.TextBoxPs.TextBoxP] = {}
-            self._loading_order: List[Widget.TextBoxPs.TextBoxP] = []
+        _control_cls = TextBoxP
 
-        def add(self, name: str, **kwargs) -> TextBoxP:
-            """添加文本框控件"""
-            if name in self._controls:
-                raise ValueError(f"文本框 '{name}' 已存在")
-            # 确保Name属性设置正确
-            if "Name" not in kwargs:
-                kwargs["Name"] = name
-            control = Widget.TextBoxPs.TextBoxP(**kwargs)
-            self._controls[name] = control
-            self._loading_order.append(control)
-            setattr(self, name, control)
-            return control
-
-        def get(self, name: str) -> Optional[TextBoxP]:
-            """获取文本框控件"""
-            return self._controls.get(name)
-
-        def remove(self, name: str) -> bool:
-            """移除文本框控件"""
-            if name in self._controls:
-                control = self._controls.pop(name)
-                if hasattr(self, name):
-                    delattr(self, name)
-                if control in self._loading_order:
-                    self._loading_order.remove(control)
-                return True
-            return False
-
-        def __iter__(self) -> Iterator[TextBoxP]:
-            """迭代所有文本框控件"""
-            return iter(self._controls.values())
-
-        def __len__(self) -> int:
-            """文本框控件数量"""
-            return len(self._controls)
-
-        def __contains__(self, name: str) -> bool:
-            """检查文本框控件是否存在"""
-            return name in self._controls
-
-        def get_loading_order(self) -> List[TextBoxP]:
-            """获取按载入次序排序的文本框控件列表"""
-            return sorted(self._loading_order, key=lambda c: c.Number)
-
-    class ButtonPs:
+    class ButtonPs(_ControlManagerBase):
         """按钮控件管理器"""
+        _label = "按钮"
 
         @dataclass
         class ButtonP(ControlBase):
             """按钮控件实例"""
             ControlType: str = "Button"
-            """📵按钮的控件类型为 Button"""
-            Type: Optional[int] = None  # 按钮类型
-            """📵按钮的类型 """
-            Callback: Optional[Callable[[Any, Any], Literal[True, False]]] = None  # 回调函数
-            """📵按钮被按下后触发的回调函数"""
-            Url: str = ""  # 需要打开的 URL
-            """📵URL类型的按钮被按下后跳转的URL"""
+            Type: Optional[int] = None
+            Callback: Optional[Callable[[Any, Any], Literal[True, False]]] = None
+            Url: str = ""
 
             def __repr__(self) -> str:
                 type_name = "未知类按钮"
@@ -10374,72 +10271,21 @@ class Widget:
                     type_name = "打开 URL 的按钮"
                 return f"<ButtonP Name='{self.Name}' Number={self.Number} Type='{type_name}' Callback={self.Callback is not None}>"
 
-        def __init__(self):
-            self._controls: Dict[str, Widget.ButtonPs.ButtonP] = {}
-            self._loading_order: List[Widget.ButtonPs.ButtonP] = []
+        _control_cls = ButtonP
 
-        def add(self, name: str, **kwargs) -> ButtonP:
-            """添加按钮控件"""
-            if name in self._controls:
-                raise ValueError(f"按钮 '{name}' 已存在")
-            # 确保Name属性设置正确
-            if "Name" not in kwargs:
-                kwargs["Name"] = name
-            control = Widget.ButtonPs.ButtonP(**kwargs)
-            self._controls[name] = control
-            self._loading_order.append(control)
-            setattr(self, name, control)
-            return control
-
-        def get(self, name: str) -> Optional[ButtonP]:
-            """获取按钮控件"""
-            return self._controls.get(name)
-
-        def remove(self, name: str) -> bool:
-            """移除按钮控件"""
-            if name in self._controls:
-                control = self._controls.pop(name)
-                if hasattr(self, name):
-                    delattr(self, name)
-                if control in self._loading_order:
-                    self._loading_order.remove(control)
-                return True
-            return False
-
-        def __iter__(self) -> Iterator[ButtonP]:
-            """迭代所有按钮控件"""
-            return iter(self._controls.values())
-
-        def __len__(self) -> int:
-            """按钮控件数量"""
-            return len(self._controls)
-
-        def __contains__(self, name: str) -> bool:
-            """检查按钮控件是否存在"""
-            return name in self._controls
-
-        def get_loading_order(self) -> List[ButtonP]:
-            """获取按载入次序排序的按钮控件列表"""
-            return sorted(self._loading_order, key=lambda c: c.Number)
-
-    class ComboBoxPs:
+    class ComboBoxPs(_ControlManagerBase):
         """组合框控件管理器"""
+        _label = "组合框"
 
         @dataclass
         class ComboBoxP(ControlBase):
             """组合框控件实例"""
             ControlType: str = "ComboBox"
-            """📵组合框的控件类型为 ComboBox"""
-            Type: Optional[int] = None  # 组合框类型
-            """📵组合框类型"""
+            Type: Optional[int] = None
             LongDescription: str = ""
-            """📵长描述"""
             Text: str = ""
-            """组合框显示的文字"""
             Value: str = ""
-            """组合框显示的文字对应的值"""
-            Dictionary: Dict[str, Any] = field(default_factory=dict)  # 数据字典
-            """组合框选项字典"""
+            Dictionary: Dict[str, Any] = field(default_factory=dict)
 
             def __repr__(self) -> str:
                 type_name = "未知类组合框"
@@ -10451,70 +10297,20 @@ class Widget:
                     type_name = "不可编辑。显示为单选按钮"
                 return f"<ComboBoxP Name='{self.Name}' Number={self.Number} Type='{type_name}' Text='{self.Text}'>"
 
-        def __init__(self):
-            self._controls: Dict[str, Widget.ComboBoxPs.ComboBoxP] = {}
-            self._loading_order: List[Widget.ComboBoxPs.ComboBoxP] = []
+        _control_cls = ComboBoxP
 
-        def add(self, name: str, **kwargs) -> ComboBoxP:
-            """添加组合框控件"""
-            if name in self._controls:
-                raise ValueError(f"组合框 '{name}' 已存在")
-            # 确保Name属性设置正确
-            if "Name" not in kwargs:
-                kwargs["Name"] = name
-            control = Widget.ComboBoxPs.ComboBoxP(**kwargs)
-            self._controls[name] = control
-            self._loading_order.append(control)
-            setattr(self, name, control)
-            return control
-
-        def get(self, name: str) -> Optional[ComboBoxP]:
-            """获取组合框控件"""
-            return self._controls.get(name)
-
-        def remove(self, name: str) -> bool:
-            """移除组合框控件"""
-            if name in self._controls:
-                control = self._controls.pop(name)
-                if hasattr(self, name):
-                    delattr(self, name)
-                if control in self._loading_order:
-                    self._loading_order.remove(control)
-                return True
-            return False
-
-        def __iter__(self) -> Iterator[ComboBoxP]:
-            """迭代所有组合框控件"""
-            return iter(self._controls.values())
-
-        def __len__(self) -> int:
-            """组合框控件数量"""
-            return len(self._controls)
-
-        def __contains__(self, name: str) -> bool:
-            """检查组合框控件是否存在"""
-            return name in self._controls
-
-        def get_loading_order(self) -> List[ComboBoxP]:
-            """获取按载入次序排序的组合框控件列表"""
-            return sorted(self._loading_order, key=lambda c: c.Number)
-
-    class PathBoxPs:
+    class PathBoxPs(_ControlManagerBase):
         """路径对话框控件管理器"""
+        _label = "路径对话框"
 
         @dataclass
         class PathBoxP(ControlBase):
             """路径对话框控件实例"""
             ControlType: str = "PathBox"
-            """📵路径对话框的控件类型为 PathBox"""
-            Type: Optional[int] = None  # 路径对话框类型
-            """📵路径对话框的类型"""
+            Type: Optional[int] = None
             Text: str = ""
-            """路径对话框显示的路径"""
-            Filter: Optional[str] = ""  # 文件种类（筛选条件）
-            """路径对话框筛选的文件种类（筛选条件）"""
-            StartPath: str = ""  # 对话框起始路径
-            """路径对话框选择文件的起始路径"""
+            Filter: Optional[str] = ""
+            StartPath: str = ""
 
             def __repr__(self) -> str:
                 type_name = "未知类型路径对话框"
@@ -10526,71 +10322,19 @@ class Widget:
                     type_name = "文件夹对话框"
                 return f"<PathBoxP Name='{self.Name}' Number={self.Number} Type='{type_name}' Text='{self.Text}'>"
 
-        def __init__(self):
-            self._controls: Dict[str, Widget.PathBoxPs.PathBoxP] = {}
-            self._loading_order: List[Widget.PathBoxPs.PathBoxP] = []
+        _control_cls = PathBoxP
 
-        def add(self, name: str, **kwargs) -> PathBoxP:
-            """添加路径对话框控件"""
-            if name in self._controls:
-                raise ValueError(f"路径对话框 '{name}' 已存在")
-            # 确保Name属性设置正确
-            if "Name" not in kwargs:
-                kwargs["Name"] = name
-            control = Widget.PathBoxPs.PathBoxP(**kwargs)
-            self._controls[name] = control
-            self._loading_order.append(control)
-            setattr(self, name, control)
-            return control
-
-        def get(self, name: str) -> Optional[PathBoxP]:
-            """获取路径对话框控件"""
-            return self._controls.get(name)
-
-        def remove(self, name: str) -> bool:
-            """移除路径对话框控件"""
-            if name in self._controls:
-                control = self._controls.pop(name)
-                if hasattr(self, name):
-                    delattr(self, name)
-                if control in self._loading_order:
-                    self._loading_order.remove(control)
-                return True
-            return False
-
-        def __iter__(self) -> Iterator[PathBoxP]:
-            """迭代所有路径对话框控件"""
-            return iter(self._controls.values())
-
-        def __len__(self) -> int:
-            """路径对话框控件数量"""
-            return len(self._controls)
-
-        def __contains__(self, name: str) -> bool:
-            """检查路径对话框控件是否存在"""
-            return name in self._controls
-
-        def get_loading_order(self) -> List[PathBoxP]:
-            """获取按载入次序排序的路径对话框控件列表"""
-            return sorted(self._loading_order, key=lambda c: c.Number)
-
-    class GroupPs:
+    class GroupPs(_ControlManagerBase):
         """分组框控件管理器"""
+        _label = "分组框"
 
         @dataclass
         class GroupP(ControlBase):
             """分组框控件实例（独立控件）"""
             ControlType: str = "Group"
-            """📵分组框的控件类型为 Group"""
-            Type: Any = None  # 分组框类型
-            """
-            📵分组框的类型
-            [obs.OBS_GROUP_NORMAL, obs.OBS_GROUP_CHECKABLE]
-            """
-            GroupProps: Any = None  # 统辖属性集
-            """📵分组框的自身控件属性集"""
+            Type: Any = None
+            GroupProps: Any = None
             Bool: Any = False
-            """带复选框的分组框的选中状态"""
 
             def __repr__(self) -> str:
                 type_name = "未知类分组框"
@@ -10600,90 +10344,37 @@ class Widget:
                     type_name = "具有复选框、名称和内容的可选组"
                 return f"<GroupP Name='{self.Name}' Number={self.Number} Type='{type_name}'>"
 
-        def __init__(self):
-            self._groups: Dict[str, Widget.GroupPs.GroupP] = {}
-            self._loading_order: List[Widget.GroupPs.GroupP] = []
+        _control_cls = GroupP
 
-        def add(self, name: str, **kwargs) -> GroupP:
-            """添加分组框控件"""
-            if name in self._groups:
-                raise ValueError(f"分组框 '{name}' 已存在")
-            # 确保Name属性设置正确
-            if "Name" not in kwargs:
-                kwargs["Name"] = name
-            group = Widget.GroupPs.GroupP(**kwargs)
-            self._groups[name] = group
-            self._loading_order.append(group)
-            setattr(self, name, group)
-            return group
-
-        def get(self, name: str) -> Optional[GroupP]:
-            """获取分组框控件"""
-            return self._groups.get(name)
-
-        def remove(self, name: str) -> bool:
-            """移除分组框控件"""
-            if name in self._groups:
-                group = self._groups.pop(name)
-                if hasattr(self, name):
-                    delattr(self, name)
-                if group in self._loading_order:
-                    self._loading_order.remove(group)
-                return True
-            return False
-
-        def __iter__(self) -> Iterator[GroupP]:
-            """迭代所有分组框控件"""
-            return iter(self._groups.values())
-
-        def __len__(self) -> int:
-            """分组框控件数量"""
-            return len(self._groups)
-
-        def __contains__(self, name: str) -> bool:
-            """检查分组框控件是否存在"""
-            return name in self._groups
-
-        def get_loading_order(self) -> List[GroupP]:
-            """获取按载入次序排序的分组框控件列表"""
-            return sorted(self._loading_order, key=lambda c: c.Number)
+        @property
+        def _groups(self):
+            return self._controls
 
     def __init__(self):
         """初始化表单管理器"""
-        self.CheckBox = Widget.CheckBoxPs()
-        """复选框"""
-        self.DigitalDisplay = Widget.DigitalDisplayPs()
-        """数字框"""
-        self.TextBox = Widget.TextBoxPs()
-        """文本框"""
-        self.Button = Widget.ButtonPs()
-        """按钮"""
-        self.ComboBox = Widget.ComboBoxPs()
-        """组合框"""
-        self.PathBox = Widget.PathBoxPs()
-        """路径对话框"""
-        self.Group = Widget.GroupPs()
-        """分组框"""
+        self._dirty: bool = True
+        self.CheckBox = Widget.CheckBoxPs(self._mark_dirty)
+        self.DigitalDisplay = Widget.DigitalDisplayPs(self._mark_dirty)
+        self.TextBox = Widget.TextBoxPs(self._mark_dirty)
+        self.Button = Widget.ButtonPs(self._mark_dirty)
+        self.ComboBox = Widget.ComboBoxPs(self._mark_dirty)
+        self.PathBox = Widget.PathBoxPs(self._mark_dirty)
+        self.Group = Widget.GroupPs(self._mark_dirty)
         self.widget_Button_dict: Dict[str, Dict[str, Dict[str, str]]] = {}
-        """按钮控件名称列表【属性集ps】【控件在自己类中的对象名】【"Name"|"Description"】【控件唯一名|控件用户层介绍】"""
         self.widget_Group_dict: Dict[str, Dict[str, Dict[str, str]]] = {}
-        """分组框控件名称列表【属性集ps】【控件在自己类中的对象名】【"Name"|"Description"】【控件唯一名|控件用户层介绍】"""
         self.widget_TextBox_dict: Dict[str, Dict[str, Dict[str, str]]] = {}
-        """文本框控件名称列表【属性集ps】【控件在自己类中的对象名】【"Name"|"Description"】【控件唯一名|控件用户层介绍】"""
         self.widget_ComboBox_dict: Dict[str, Dict[str, Dict[str, str]]] = {}
-        """组合框控件名称列表【属性集ps】【控件在自己类中的对象名】【"Name"|"Description"】【控件唯一名|控件用户层介绍】"""
         self.widget_PathBox_dict: Dict[str, Dict[str, Dict[str, str]]] = {}
-        """路径对话框控件名称列表【属性集ps】【控件在自己类中的对象名】【"Name"|"Description"】【控件唯一名|控件用户层介绍】"""
         self.widget_DigitalDisplay_dict: Dict[str, Dict[str, Dict[str, str]]] = {}
-        """数字框控件名称列表【属性集ps】【控件在自己类中的对象名】【"Name"|"Description"】【控件唯一名|控件用户层介绍】"""
         self.widget_CheckBox_dict: Dict[str, Dict[str, Dict[str, str]]] = {}
-        """复选框控件名称列表【属性集ps】【控件在自己类中的对象名】【"Name"|"Description"】【控件唯一名|控件用户层介绍】"""
         self.widget_list: List[str] = []
-        """一个用于规定控件加载顺序的列表"""
         self.props_Collection: dict[str, set[str]] = {}
-        """一个用于记录控件属性集名称的集合"""
         self._all_controls: List[Any] = []
         self._loading_dict: Dict[int, Any] = {}
+        self._sorted_controls_cache: List[Any] = []
+
+    def _mark_dirty(self):
+        self._dirty = True
 
     @property
     def widget_dict_all(self) -> dict[
@@ -10708,7 +10399,6 @@ class Widget:
     def _update_all_controls(self):
         """更新所有控件列表"""
         self._all_controls = []
-        # 收集所有类型的控件
         self._all_controls.extend(self.CheckBox)
         self._all_controls.extend(self.DigitalDisplay)
         self._all_controls.extend(self.TextBox)
@@ -10718,16 +10408,12 @@ class Widget:
         self._all_controls.extend(self.Group)
 
     def loading(self):
-        """按载入次序排序所有控件"""
+        """按载入次序排序所有控件（结果缓存，仅在脏标记时重新构建）"""
         self._update_all_controls()
-        # 按Number属性排序
         sorted_controls = sorted(self._all_controls, key=lambda c: c.Number)
-        name_dict = {}  # 用于检测名称冲突
-
-        # 创建载入次序字典
+        name_dict = {}
         self._loading_dict = {}
         for control in sorted_controls:
-            # 检查名称冲突
             if control.Name in name_dict:
                 existing_control = name_dict[control.Name]
                 raise ValueError(
@@ -10736,8 +10422,7 @@ class Widget:
                     f"'{existing_control.Name}' "
                     f"(类型: {type(existing_control).__name__}, 载入次序: {existing_control.Number}) 重名"
                 )
-            else:
-                name_dict[control.Name] = control
+            name_dict[control.Name] = control
             if control.Number in self._loading_dict:
                 existing_control = self._loading_dict[control.Number]
                 raise ValueError(
@@ -10746,84 +10431,83 @@ class Widget:
                     f"使用相同的Number值 {control.Number}"
                 )
             self._loading_dict[control.Number] = control
+        self._sorted_controls_cache = sorted_controls
+        self._dirty = False
+
+    def _ensure_loaded(self):
+        if self._dirty:
+            self.loading()
 
     def get_control_by_number(self, number: int) -> Optional[Any]:
         """通过载入次序获取控件"""
-        self.loading()  # 确保已排序
+        self._ensure_loaded()
         return self._loading_dict.get(number)
 
     def get_control_by_name(self, name: str) -> Optional[Any]:
         """通过名称获取控件"""
-        # 在顶级控件中查找
-        for manager in [self.CheckBox, self.DigitalDisplay, self.TextBox,
-                        self.Button, self.ComboBox, self.PathBox, self.Group]:
+        for manager in (self.CheckBox, self.DigitalDisplay, self.TextBox,
+                        self.Button, self.ComboBox, self.PathBox, self.Group):
             if name in manager:
                 return manager.get(name)
         return None
 
     def get_sorted_controls(self) -> List[Any]:
         """获取按载入次序排序的所有控件列表"""
-        self.loading()
-        return list(self._loading_dict.values())
+        self._ensure_loaded()
+        return list(self._sorted_controls_cache)
 
     def clean(self):
         """清除所有控件并重置表单"""
-        # 重置所有控件管理器
-        self.CheckBox = Widget.CheckBoxPs()
-        self.DigitalDisplay = Widget.DigitalDisplayPs()
-        self.TextBox = Widget.TextBoxPs()
-        self.Button = Widget.ButtonPs()
-        self.ComboBox = Widget.ComboBoxPs()
-        self.PathBox = Widget.PathBoxPs()
-        self.Group = Widget.GroupPs()
-
-        # 清空内部存储
+        self.CheckBox = Widget.CheckBoxPs(self._mark_dirty)
+        self.DigitalDisplay = Widget.DigitalDisplayPs(self._mark_dirty)
+        self.TextBox = Widget.TextBoxPs(self._mark_dirty)
+        self.Button = Widget.ButtonPs(self._mark_dirty)
+        self.ComboBox = Widget.ComboBoxPs(self._mark_dirty)
+        self.PathBox = Widget.PathBoxPs(self._mark_dirty)
+        self.Group = Widget.GroupPs(self._mark_dirty)
         self._all_controls = []
         self._loading_dict = {}
-
-        return self  # 支持链式调用
+        self._sorted_controls_cache = []
+        self._dirty = True
+        return self
 
     def preliminary_configuration_control(self):
         """
         创建初始控件
         """
-        for basic_types_controls in self.widget_dict_all:
-            log_save(obs.LOG_INFO, f"{basic_types_controls}")
-            for Ps in self.widget_dict_all[basic_types_controls]:
+        for basic_types_controls, ps_map in self.widget_dict_all.items():
+            widget_types_controls = getattr(self, basic_types_controls)
+            for Ps, controls in ps_map.items():
                 if Ps not in self.props_Collection:
                     self.props_Collection[Ps] = set()
-                log_save(obs.LOG_INFO, f"\t{Ps}")
-                for name in self.widget_dict_all[basic_types_controls][Ps]:
-                    widget_types_controls = getattr(self, basic_types_controls)
-                    widget_types_controls.add(name)
-                    log_save(obs.LOG_INFO, f"\t\t添加 {name}")
-                    obj = getattr(widget_types_controls, name)
-                    obj.Name = self.widget_dict_all[basic_types_controls][Ps][name]["Name"]
+                for name, cfg in controls.items():
+                    obj = widget_types_controls.add(name)
+                    obj.Name = cfg["Name"]
                     self.props_Collection[Ps].add(obj.Name)
-                    if obj.ControlType in ["DigitalDisplay", "TextBox", "Button", "ComboBox", "PathBox", "Group"]:
-                        obj.Type = self.widget_dict_all[basic_types_controls][Ps][name]["Type"]
-                    if obj.ControlType in ["Button"]:
-                        obj.Callback = self.widget_dict_all[basic_types_controls][Ps][name]["Callback"]
+                    if obj.ControlType in ("DigitalDisplay", "TextBox", "Button", "ComboBox", "PathBox", "Group"):
+                        obj.Type = cfg["Type"]
+                    if obj.ControlType == "Button":
+                        obj.Callback = cfg["Callback"]
                         if obj.Type == obs.OBS_BUTTON_URL:
-                            obj.Url = self.widget_dict_all[basic_types_controls][Ps][name]["Url"]
-                    if obj.ControlType in ["Group"]:
-                        obj.GroupProps = self.widget_dict_all[basic_types_controls][Ps][name]["GroupProps"]
-                    if obj.ControlType in ["TextBox", "ComboBox"]:
-                        obj.LongDescription = self.widget_dict_all[basic_types_controls][Ps][name].get(
-                            "LongDescription", "")
-                    if obj.ControlType in ["DigitalDisplay"]:
-                        obj.Suffix = self.widget_dict_all[basic_types_controls][Ps][name]["Suffix"]
-                    if obj.ControlType in ["PathBox"]:
-                        obj.Filter = self.widget_dict_all[basic_types_controls][Ps][name]["Filter"]
-                        obj.StartPath = self.widget_dict_all[basic_types_controls][Ps][name]["StartPath"]
+                            obj.Url = cfg["Url"]
+                    elif obj.ControlType == "Group":
+                        obj.GroupProps = cfg["GroupProps"]
+                    elif obj.ControlType in ("TextBox", "ComboBox"):
+                        obj.LongDescription = cfg.get("LongDescription", "")
+                    elif obj.ControlType == "DigitalDisplay":
+                        obj.Suffix = cfg["Suffix"]
+                    elif obj.ControlType == "PathBox":
+                        obj.Filter = cfg["Filter"]
+                        obj.StartPath = cfg["StartPath"]
                     obj.Number = self.widget_list.index(obj.Name)
-                    obj.ModifiedIs = self.widget_dict_all[basic_types_controls][Ps][name]["ModifiedIs"]
-                    obj.Description = self.widget_dict_all[basic_types_controls][Ps][name]["Description"]
+                    obj.ModifiedIs = cfg["ModifiedIs"]
+                    obj.Description = cfg["Description"]
                     obj.Props = Ps
+        self._dirty = True
 
     def __repr__(self) -> str:
         """返回表单的可读表示形式"""
-        self._update_all_controls()
+        self._ensure_loaded()
         return f"<Widget controls={len(self._all_controls)}>"
 
 
@@ -10836,22 +10520,28 @@ def trigger_frontend_event(event):
     Returns:
 
     """
-    log_save(obs.LOG_INFO, f"监测到obs前端事件: {ExplanatoryDictionary.information4frontend_event[event]}")
+    event_desc = ExplanatoryDictionary.information4frontend_event.get(event, f"未知事件({event})")
+    log_save(obs.LOG_INFO, f"监测到obs前端事件: {event_desc}")
 
     if GlobalVariableOfData.causeOfTheFrontDeskIncident:
         log_save(obs.LOG_INFO, f"此次 事件 由【{GlobalVariableOfData.causeOfTheFrontDeskIncident}】引起")
 
+    should_clear_cache = False
     if event == obs.OBS_FRONTEND_EVENT_STREAMING_STARTED:
         if not GlobalVariableOfData.causeOfTheFrontDeskIncident:
             log_save(obs.LOG_INFO, "此次 推流已开始 事件 由前台按钮【开始直播】引起")
 
         if widget.CheckBox.linkStreamLiveStart.Bool:
-            if not get_live_status():
-                log_save(obs.LOG_INFO, "未开播，此次 推流已开始 事件 发送 直播申请")
-                ButtonFunction.button_function_start_live()
+            if get_b_u_c_m().get_default_user_id() and get_room_status():
+                if not get_live_status():
+                    log_save(obs.LOG_INFO, "未开播，此次 推流已开始 事件 发送 直播申请")
+                    ButtonFunction.button_function_start_live()
+                else:
+                    log_save(obs.LOG_INFO, "正在直播，此次 推流已开始 事件 不发送 直播申请")
             else:
-                log_save(obs.LOG_INFO, "正在直播，此次 推流已开始 事件 不发送 直播申请")
+                log_save(obs.LOG_WARNING, "未登录账号或无直播间，跳过自动开播")
         GlobalVariableOfData.causeOfTheFrontDeskIncident = ""
+        should_clear_cache = True
     elif event == obs.OBS_FRONTEND_EVENT_STREAMING_STOPPED:
         if not GlobalVariableOfData.causeOfTheFrontDeskIncident:
             log_save(obs.LOG_INFO, "此次 推流已结束 事件 由前台按钮【停止直播】引起")
@@ -10859,21 +10549,25 @@ def trigger_frontend_event(event):
         if widget.CheckBox.linkStreamLiveStop.Bool:
             if GlobalVariableOfData.causeOfTheFrontDeskIncident == "开始直播并复制推流码":
                 log_save(obs.LOG_INFO, "此次 推流已结束 事件 不发送 撤销直播申请")
-            else:
+            elif get_b_u_c_m().get_default_user_id() and get_room_status():
                 if get_live_status():
                     log_save(obs.LOG_INFO, "正在直播，此次 推流已结束 事件 发送 撤销直播申请")
                     ButtonFunction.button_function_stop_live()
         GlobalVariableOfData.causeOfTheFrontDeskIncident = ""
+        should_clear_cache = True
     elif event == obs.OBS_FRONTEND_EVENT_FINISHED_LOADING:
         # 尝试关闭弹幕web
         if widget.CheckBox.resetDanmuSource.Bool:
             log_save(obs.LOG_INFO, "此次 OBS 完成加载 事件 清除哔哩哔哩弹幕浏览器源")
             ButtonFunction.button_function_remove_danmu_browser()
     elif event == obs.OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN:
-        if get_live_status():
+        if get_b_u_c_m().get_default_user_id() and get_room_status() and get_live_status():
             log_save(obs.LOG_INFO, "正在直播，此次 脚本关闭中 事件 发送 撤销直播申请")
             ButtonFunction.button_function_stop_live()
-    clear_cache()
+        should_clear_cache = True
+
+    if should_clear_cache:
+        clear_cache()
     return True
 
 
@@ -10931,42 +10625,48 @@ def script_defaults(settings):  # 设置其默认值
 
     if not widget.verification_number_controls:
         return None
-    # 检查网络连接
-    network_connection_info = Tools.check_network_connection()
-    GlobalVariableOfData.networkConnectionStatus = network_connection_info["connected"]
-    if GlobalVariableOfData.networkConnectionStatus:
-        log_save(obs.LOG_INFO, f"⭐检查网络连接: {network_connection_info['message']}⭐")
-    else:
-        log_save(obs.LOG_ERROR, f"⚠️检查网络连接: {network_connection_info['message']}")
-        log_save(obs.LOG_ERROR, f"❌{network_connection_info.get('error', '')}")
-        return None
-    ssl_verification_info = Tools.check_ssl_verification()
-    GlobalVariableOfData.sslVerification = ssl_verification_info['success']
-    log_save(obs.LOG_DEBUG, f"🥓[SSL] {ssl_verification_info['message']}")
+    # 检查网络连接（带 TTL 缓存，避免每次按钮刷新都阻塞执行 DNS + SSL 探测）
+    now_ts = time.time()
+    need_network_check = (
+        not GlobalVariableOfData.networkConnectionStatus
+        or (now_ts - GlobalVariableOfData._network_checked_at) >= GlobalVariableOfData._network_check_ttl
+    )
+    if need_network_check:
+        network_connection_info = Tools.check_network_connection()
+        GlobalVariableOfData.networkConnectionStatus = network_connection_info["connected"]
+        if GlobalVariableOfData.networkConnectionStatus:
+            log_save(obs.LOG_INFO, f"⭐检查网络连接: {network_connection_info['message']}⭐")
+            ssl_verification_info = Tools.check_ssl_verification()
+            GlobalVariableOfData.sslVerification = ssl_verification_info['success']
+            log_save(obs.LOG_DEBUG, f"🥓[SSL] {ssl_verification_info['message']}")
+            GlobalVariableOfData._network_checked_at = now_ts
+        else:
+            log_save(obs.LOG_ERROR, f"⚠️检查网络连接: {network_connection_info['message']}")
+            log_save(obs.LOG_ERROR, f"❌{network_connection_info.get('error', '')}")
+            return None
 
-    # 设置控件属性参数
-    GlobalVariableOfData.scriptsDataDirpath = Path(f"{script_path()}bilibili-live")
-    log_save(obs.LOG_INFO, f"║║脚本用户数据文件夹路径：{GlobalVariableOfData.scriptsDataDirpath}")
-    GlobalVariableOfData.scriptsUsersConfigFilepath = Path(GlobalVariableOfData.scriptsDataDirpath) / "config.json"
-    log_save(obs.LOG_INFO, f"║║脚本用户数据路径：{GlobalVariableOfData.scriptsUsersConfigFilepath}")
-    GlobalVariableOfData.scriptsTempDir = Path(GlobalVariableOfData.scriptsDataDirpath) / "temp"
-    os.makedirs(GlobalVariableOfData.scriptsTempDir, exist_ok=True)
-    log_save(obs.LOG_INFO, f"║║脚本临时文件夹路径：{GlobalVariableOfData.scriptsTempDir}")
-    GlobalVariableOfData.scriptsLogDir = Path(GlobalVariableOfData.scriptsDataDirpath) / "log"
-    os.makedirs(GlobalVariableOfData.scriptsLogDir, exist_ok=True)
-    log_save(obs.LOG_INFO, f"║║脚本日志文件夹路径：{GlobalVariableOfData.scriptsLogDir}")
-    GlobalVariableOfData.danmuLogDir = Path(GlobalVariableOfData.scriptsDataDirpath) / "danmu"
-    os.makedirs(GlobalVariableOfData.danmuLogDir, exist_ok=True)
-    log_save(obs.LOG_INFO, f"║║弹幕日志文件夹路径：{GlobalVariableOfData.danmuLogDir}")
-    GlobalVariableOfData.scriptsCacheDir = Path(GlobalVariableOfData.scriptsDataDirpath) / "cache"
-    os.makedirs(GlobalVariableOfData.scriptsCacheDir, exist_ok=True)
-    log_save(obs.LOG_INFO, f"║║脚本缓存文件夹路径：{GlobalVariableOfData.scriptsCacheDir}")
+    # 设置控件属性参数（首次初始化或路径未设置时创建目录）
+    if not GlobalVariableOfData._dirs_initialized or GlobalVariableOfData.scriptsDataDirpath is None:
+        GlobalVariableOfData.scriptsDataDirpath = Path(f"{script_path()}bilibili-live")
+        log_save(obs.LOG_INFO, f"║║脚本用户数据文件夹路径：{GlobalVariableOfData.scriptsDataDirpath}")
+        GlobalVariableOfData.scriptsUsersConfigFilepath = Path(GlobalVariableOfData.scriptsDataDirpath) / "config.json"
+        log_save(obs.LOG_INFO, f"║║脚本用户数据路径：{GlobalVariableOfData.scriptsUsersConfigFilepath}")
+        GlobalVariableOfData.scriptsTempDir = Path(GlobalVariableOfData.scriptsDataDirpath) / "temp"
+        os.makedirs(GlobalVariableOfData.scriptsTempDir, exist_ok=True)
+        GlobalVariableOfData.scriptsLogDir = Path(GlobalVariableOfData.scriptsDataDirpath) / "log"
+        os.makedirs(GlobalVariableOfData.scriptsLogDir, exist_ok=True)
+        GlobalVariableOfData.danmuLogDir = Path(GlobalVariableOfData.scriptsDataDirpath) / "danmu"
+        os.makedirs(GlobalVariableOfData.danmuLogDir, exist_ok=True)
+        GlobalVariableOfData.scriptsCacheDir = Path(GlobalVariableOfData.scriptsDataDirpath) / "cache"
+        os.makedirs(GlobalVariableOfData.scriptsCacheDir, exist_ok=True)
+        GlobalVariableOfData._dirs_initialized = True
 
     # =================================================================================================================
     # 设置属性集合=======================================================================================================
     psg_unv_name = set()
-    for psg in get_common_widget_visibility():
-        if not bool(get_common_widget_visibility().get(psg, True)):
+    widget_visibility_map = get_common_widget_visibility()
+    for psg, vis in widget_visibility_map.items():
+        if not bool(vis) and psg in widget.props_Collection:
             psg_unv_name |= widget.props_Collection[psg]
     log_save(obs.LOG_INFO, f"关闭显示：{psg_unv_name}")
 
@@ -11217,8 +10917,9 @@ def script_defaults(settings):  # 设置其默认值
 
     widget_specific_object = widget.Button.roomCoverUpdate
     if widget_specific_object.Name in update_widget_for_props_name:
-        widget_specific_object.Visible = False if widget_specific_object.Name in psg_unv_name else False
-        widget_specific_object.Enabled = False
+        widget_specific_object.Visible = False if widget_specific_object.Name in psg_unv_name else bool(
+            get_room_status())
+        widget_specific_object.Enabled = bool(get_room_status())
 
     widget_specific_object = widget.ComboBox.roomCommonTitles
     if widget_specific_object.Name in update_widget_for_props_name:
@@ -11725,8 +11426,9 @@ def script_defaults(settings):  # 设置其默认值
 
     widget_specific_object = widget.Button.updateScriptSet
     if widget_specific_object.Name in update_widget_for_props_name:
-        widget_specific_object.Visible = False if widget_specific_object.Name in psg_unv_name else True if get_common_danmu_roomid_dict() else False
-        widget_specific_object.Enabled = True
+        widget_specific_object.Visible = False if widget_specific_object.Name in psg_unv_name else bool(
+            get_b_u_c_m().get_default_user_id())
+        widget_specific_object.Enabled = bool(get_b_u_c_m().get_default_user_id())
 
     clear_cache()
     return True
@@ -11753,7 +11455,7 @@ def script_description():
 <body style="margin:0; padding:12px; background-color:#2b2b2b; color:#e0e0e0; font-family:'Microsoft YaHei', sans-serif; display:flex; justify-content:center; align-items:center; height:100vh;">
 <div style="display:flex; align-items:center; background-color:rgba(255,193,7,0.1); border:1px solid rgba(255,193,7,0.3); padding:12px 20px; max-width:300px;">
     <div style="font-size:20px; color:#ffc107; margin-right:12px;">⚠</div>
-    <div style="color:#ffc107; font-weight:600; font-size:16px;">网络不可用</div>
+    <div style="color:#ffc107; font-weight:600; font-size:16px;">{failure_t}</div>
 </div>
 </body>
 </html>
@@ -11856,7 +11558,7 @@ def script_properties():  # 建立控件
         if w.ControlType == "CheckBox":
             # 添加复选框控件
             log_save(obs.LOG_INFO, f"复选框控件: {w.Name} 【{w.Description}】")
-            obs.obs_properties_add_bool(props_dict[w.Props], w.Name, w.Description)
+            w.Obj = obs.obs_properties_add_bool(props_dict[w.Props], w.Name, w.Description)
         elif w.ControlType == "DigitalDisplay":
             # 添加数字控件
             log_save(obs.LOG_INFO, f"数字框控件: {w.Name} 【{w.Description}】")
@@ -11898,7 +11600,7 @@ def script_properties():  # 建立控件
             w.Obj = obs.obs_properties_add_group(props_dict[w.Props], w.Name, w.Description, w.Type,
                                                  props_dict[w.GroupProps])
 
-        if w.ModifiedIs:
+        if w.ModifiedIs and w.Obj is not None:
             log_save(obs.LOG_INFO, f"为{w.ControlType}: 【{w.Description}】添加钩子函数")
             obs.obs_property_set_modified_callback(w.Obj, lambda ps, p, st, name=w.Name: property_modified(name))
 
@@ -11915,7 +11617,11 @@ def update_ui_interface_data():
     更新UI界面数据
     Returns:
     """
+    if GlobalVariableOfData.script_settings is None:
+        return False
     for w in widget.get_sorted_controls():
+        if w.Obj is None:
+            continue
         if w.Props in GlobalVariableOfData.update_widget_for_props_dict:
             if w.Name in GlobalVariableOfData.update_widget_for_props_dict[w.Props]:
                 if obs.obs_property_visible(w.Obj) != w.Visible:
@@ -11936,8 +11642,9 @@ def update_ui_interface_data():
                     if w.Type == obs.OBS_TEXT_INFO:
                         if obs.obs_property_text_info_type(w.Obj) != w.InfoType:
                             obs.obs_property_text_set_info_type(w.Obj, w.InfoType)
-                    if obs.obs_data_get_string(GlobalVariableOfData.script_settings, w.Name) != w.Text:
-                        obs.obs_data_set_string(GlobalVariableOfData.script_settings, w.Name, w.Text)
+                    text_val = w.Text if w.Text is not None else ""
+                    if obs.obs_data_get_string(GlobalVariableOfData.script_settings, w.Name) != text_val:
+                        obs.obs_data_set_string(GlobalVariableOfData.script_settings, w.Name, text_val)
                 elif w.ControlType == "Button":
                     pass
                 elif w.ControlType == "ComboBox":
@@ -11948,32 +11655,44 @@ def update_ui_interface_data():
                         combo_box_option_dictionary[combo_box_option_dictionary_key] = combo_box_option_dictionary_value
                     if w.Dictionary != combo_box_option_dictionary:
                         obs.obs_property_list_clear(w.Obj)
-                        for dict_key in w.Dictionary:
+                        for dict_key, dict_val in w.Dictionary.items():
                             if dict_key != w.Text:
                                 obs.obs_property_list_add_string(
-                                    w.Obj, dict_key, w.Dictionary[dict_key]
+                                    w.Obj, str(dict_key), str(dict_val)
                                 )
                             else:
-                                obs.obs_property_list_insert_string(w.Obj, 0, w.Text, w.Value)
+                                obs.obs_property_list_insert_string(w.Obj, 0, str(w.Text), str(w.Value))
+                    item_count = obs.obs_property_list_item_count(w.Obj)
                     if w.Type == obs.OBS_COMBO_TYPE_EDITABLE:
-                        if obs.obs_data_get_string(GlobalVariableOfData.script_settings, w.Name) != w.Text:
+                        target_text = w.Text if w.Text is not None else (
+                            obs.obs_property_list_item_name(w.Obj, 0) if item_count > 0 else ""
+                        )
+                        if target_text is None:
+                            target_text = ""
+                        if obs.obs_data_get_string(GlobalVariableOfData.script_settings, w.Name) != target_text:
                             obs.obs_data_set_string(
-                                GlobalVariableOfData.script_settings, w.Name, obs.obs_property_list_item_name(w.Obj, 0)
+                                GlobalVariableOfData.script_settings, w.Name, str(target_text)
                             )
                     elif w.Type == obs.OBS_COMBO_TYPE_LIST:
-                        if obs.obs_data_get_string(GlobalVariableOfData.script_settings, w.Name) != w.Value:
+                        target_val = None
+                        if w.Value is not None and str(w.Value) in (str(v) for v in w.Dictionary.values()):
+                            target_val = str(w.Value)
+                        elif item_count > 0:
+                            target_val = obs.obs_property_list_item_string(w.Obj, 0)
+                        if target_val is None:
+                            target_val = ""
+                        if obs.obs_data_get_string(GlobalVariableOfData.script_settings, w.Name) != target_val:
                             obs.obs_data_set_string(
-                                GlobalVariableOfData.script_settings, w.Name,
-                                obs.obs_property_list_item_string(w.Obj, 0)
+                                GlobalVariableOfData.script_settings, w.Name, str(target_val)
                             )
                 elif w.ControlType == "PathBox":
-                    if obs.obs_data_get_string(GlobalVariableOfData.script_settings, w.Name) != w.Text:
-                        obs.obs_data_set_string(GlobalVariableOfData.script_settings, w.Name, w.Text)
+                    path_val = w.Text if w.Text is not None else ""
+                    if obs.obs_data_get_string(GlobalVariableOfData.script_settings, w.Name) != path_val:
+                        obs.obs_data_set_string(GlobalVariableOfData.script_settings, w.Name, path_val)
                 elif w.ControlType == "Group":
                     if w.Type == obs.OBS_GROUP_CHECKABLE:
                         if obs.obs_data_get_bool(GlobalVariableOfData.script_settings, w.Name) != w.Bool:
                             obs.obs_data_set_bool(GlobalVariableOfData.script_settings, w.Name, w.Bool)
-                        pass
     return True
 
 
@@ -11981,64 +11700,104 @@ def script_unload():
     """
     在脚本被卸载时调用。
     """
-    # """注销事件回调"""
+    # 停止仍在运行的弹幕转发服务与线程，释放端口
+    ButtonFunction._stop_danmu_service_sync()
+    # 注销事件回调
     log_save(obs.LOG_INFO, "┌——停止监视obs事件——┐")
     log_save(obs.LOG_INFO, "│  停止监视obs事件  │")
     log_save(obs.LOG_INFO, "└——停止监视obs事件——┘")
     obs.obs_frontend_remove_event_callback(trigger_frontend_event)
+    # 关闭 HTTP 连接池
+    Tools.close_http_sessions()
     log_save(obs.LOG_INFO, "╔══已卸载: bilibili-live══╗")
     log_save(obs.LOG_INFO, "║  已卸载: bilibili-live  ║")
     log_save(obs.LOG_INFO, "╚══已卸载: bilibili-live══╝")
-    # """保存日志文件"""
+    # 保存日志文件
     log_save(obs.LOG_INFO, "==保存日志文件==")
     log_save(obs.LOG_INFO, f"{'═' * 120}\n")
-    # 创建日志目录路径对象
-    log_dir = Path(GlobalVariableOfData.scriptsLogDir)
+    try:
+        log_dir = Path(GlobalVariableOfData.scriptsLogDir) if GlobalVariableOfData.scriptsLogDir else (
+            Path(f"{script_path()}bilibili-live") / "log"
+        )
+        log_dir.mkdir(parents=True, exist_ok=True)
 
-    # 生成新的日志文件名
-    new_log_filename = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
-    new_log_path = log_dir / new_log_filename
+        new_log_filename = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+        new_log_path = log_dir / new_log_filename
 
-    # 写入新的日志文件
-    with open(new_log_path, "w", encoding="utf-8") as f:
-        f.write(str(GlobalVariableOfData.logRecording))
+        with open(new_log_path, "w", encoding="utf-8") as f:
+            f.write(GlobalVariableOfData.get_log_recording())
 
-    log_num_max = 100
-
-    # 获取所有.log文件并按修改时间排序（最新的在前）
-    log_files = sorted(
-        [f for f in log_dir.iterdir() if f.is_file() and f.suffix.lower() == '.log'],
-        key=lambda x: x.stat().st_mtime,
-        reverse=True
-    )
-
-    # 如果文件数量超过100，删除最旧的文件
-    if len(log_files) > log_num_max:
-        files_to_delete = log_files[log_num_max:]
-        for old_file in files_to_delete:
-            old_file.unlink()  # 删除文件
+        log_num_max = 100
+        log_files = sorted(
+            [f for f in log_dir.iterdir() if f.is_file() and f.suffix.lower() == '.log'],
+            key=lambda x: x.stat().st_mtime,
+            reverse=True
+        )
+        if len(log_files) > log_num_max:
+            for old_file in log_files[log_num_max:]:
+                try:
+                    old_file.unlink()
+                except OSError:
+                    pass
+    except Exception as e:
+        obs.script_log(obs.LOG_WARNING, f"保存日志文件失败: {e}")
 
 
 class ButtonFunction:
     """按钮回调函数"""
 
     @staticmethod
-    def button_function_start_script(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        GlobalVariableOfData.script_loading_is = True
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
+    def _refresh_ui(props_dict: Optional[Dict[str, Set[str]]] = None) -> None:
+        """统一刷新脚本控件默认值与 UI 显示"""
+        GlobalVariableOfData.update_widget_for_props_dict = (
+            props_dict if props_dict is not None else widget.props_Collection
+        )
+        log_save(obs.LOG_INFO, "更新控件配置信息")
         script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
+        log_save(obs.LOG_INFO, "更新控件UI")
         update_ui_interface_data()
         GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+
+    @staticmethod
+    def _get_active_room_id() -> Optional[int]:
+        """优先复用已缓存的直播间 ID，避免每次操作额外请求 highlight 接口"""
+        room_id = get_room_id()
+        if room_id:
+            return int(room_id)
+        b_s_a_m = get_b_s_a_m()
+        if b_s_a_m:
+            res = b_s_a_m.get_room_highlight_info()
+            if res and res.get("success") and res.get("data") and res["data"].get("room_id"):
+                return int(res["data"]["room_id"])
+        return None
+
+    @staticmethod
+    def _stop_danmu_service_sync() -> bool:
+        """立即停止弹幕转发服务与后台线程（供按钮与 script_unload 共用）"""
+        was_active = bool(GlobalVariableOfData.danmu_run_status or GlobalVariableOfData.danmu_running)
+        GlobalVariableOfData.danmu_running = False
+        if GlobalVariableOfData.cdm is not None:
+            try:
+                GlobalVariableOfData.cdm.stop()
+            except Exception as e:
+                log_save(obs.LOG_WARNING, f"停止弹幕客户端异常: {e}")
+        if GlobalVariableOfData.ws_server is not None:
+            try:
+                GlobalVariableOfData.ws_server.stop_server()
+            except Exception as e:
+                log_save(obs.LOG_WARNING, f"停止弹幕 WebSocket 服务异常: {e}")
+        thread = GlobalVariableOfData.server_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=3)
+            if not thread.is_alive():
+                GlobalVariableOfData.server_thread = None
+                GlobalVariableOfData.danmu_run_status = False
+        return was_active
+
+    @staticmethod
+    def button_function_start_script(*args):
+        GlobalVariableOfData.script_loading_is = True
+        ButtonFunction._refresh_ui(widget.props_Collection)
         return True
 
     @staticmethod
@@ -12046,25 +11805,19 @@ class ButtonFunction:
         """
         登录并刷新控件状态
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        # ＝＝＝＝＝＝＝＝＝＝＝
-        # ＝     登录      ＝
-        # ＝＝＝＝＝＝＝＝＝＝＝
         GlobalVariableOfData.script_loading_is = True
         uid = obs.obs_data_get_string(GlobalVariableOfData.script_settings, widget.ComboBox.uid.Name)
-        if uid in ["-1"]:
+        if not uid or uid in ["-1"]:
             log_save(obs.LOG_WARNING, "请添加或选择一个账号登录")
             return False
         log_save(obs.LOG_INFO, f"即将登录的账号：{uid}")
-        log_save(obs.LOG_INFO, f"将选定的账号：{uid}，在配置文件中转移到默认账号的位置")
         try:
             uid = str(uid)
             log_save(obs.LOG_INFO, f"尝试登录用户: {uid}")
-            get_b_u_c_m().set_default_user(uid)
+            res = get_b_u_c_m().set_default_user(uid)
+            if not res.get("success"):
+                log_save(obs.LOG_ERROR, f"用户 {uid} 登录失败: {res.get('message', '')}")
+                return False
             log_save(obs.LOG_INFO, f"用户 {uid} 登录成功")
         except ValueError as e:
             log_save(obs.LOG_ERROR, f"参数错误: {str(e)}")
@@ -12074,15 +11827,7 @@ class ButtonFunction:
             raise RuntimeError("登录服务暂时不可用") from e
 
         clear_cache()
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        ButtonFunction._refresh_ui(widget.props_Collection)
         return True
 
     @staticmethod
@@ -12090,37 +11835,20 @@ class ButtonFunction:
         """
         更新账号列表
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = {
-            "account_props": widget.props_Collection["account_props"]
-        }
-        if widget.ComboBox.uid.Dictionary == {'添加或选择一个账号登录': '-1'}:
-            GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        clear_cache()
+        target_props = (
+            widget.props_Collection
+            if widget.ComboBox.uid.Dictionary == {'添加或选择一个账号登录': '-1'}
+            else {"account_props": widget.props_Collection["account_props"]}
+        )
+        ButtonFunction._refresh_ui(target_props)
         return True
 
     @staticmethod
     def button_function_qr_add_account(*args):
         """
-        二维码添加账号（新版：使用 Session 跟随重定向获取完整 Cookie）
+        二维码添加账号（使用 Session 跟随重定向获取完整 Cookie，并补全 buvid3/b_nut）
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-
         # 如果已有二维码图片，则显示并返回
         if GlobalVariableOfData.loginQRCodePillowImg:
             return ButtonFunction.button_function_show_qr_picture()
@@ -12160,7 +11888,6 @@ class ButtonFunction:
             nonlocal qrcode_key
             should_stop = False
             try:
-                # 调用 poll 获取最新状态
                 poll_result = get_b_l_i_r().poll(qrcode_key)
                 if not poll_result["success"]:
                     log_save(obs.LOG_ERROR, f"轮询请求失败: {poll_result.get('error', '')}")
@@ -12174,68 +11901,71 @@ class ButtonFunction:
                 GlobalVariableOfData.loginQrCodeReturn = data
 
                 if scan_code == 0:
-                    # ========== 登录成功，使用 Session 获取完整 Cookie ==========
                     login_url = data.get("login_url", "")
                     if not login_url:
                         log_save(obs.LOG_ERROR, "登录成功但未返回回调 URL")
                         should_stop = True
                         return
 
-                    log_save(obs.LOG_INFO, f"登录回调 URL: {login_url}")
                     log_save(obs.LOG_INFO, "正在通过重定向链获取完整 Cookie...")
 
-                    # 创建 Session 并设置请求头（模拟浏览器）
-                    session = requests.Session()
-                    session.headers.update({
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
-                        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                        'Connection': 'keep-alive',
-                        'Upgrade-Insecure-Requests': '1',
-                        'Sec-Fetch-Dest': 'document',
-                        'Sec-Fetch-Mode': 'navigate',
-                        'Sec-Fetch-Site': 'cross-site',
-                        'Sec-Fetch-User': '?1',
-                        'Cache-Control': 'max-age=0',
-                        'Referer': 'https://passport.bilibili.com/',
-                        'Origin': 'https://passport.bilibili.com'
-                    })
+                    with requests.Session() as session:
+                        session.headers.update({
+                            'User-Agent': _DEFAULT_BROWSER_UA,
+                            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+                            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+                            'Connection': 'keep-alive',
+                            'Upgrade-Insecure-Requests': '1',
+                            'Sec-Fetch-Dest': 'document',
+                            'Sec-Fetch-Mode': 'navigate',
+                            'Sec-Fetch-Site': 'cross-site',
+                            'Sec-Fetch-User': '?1',
+                            'Cache-Control': 'max-age=0',
+                            'Referer': 'https://passport.bilibili.com/',
+                            'Origin': 'https://passport.bilibili.com'
+                        })
 
-                    # 第一步：访问回调 URL（禁止自动重定向）
-                    log_save(obs.LOG_INFO, "请求1: 访问登录回调 URL (禁止自动重定向)")
-                    log_request("请求1", "GET", login_url, session.headers)
-                    resp1 = session.get(login_url, allow_redirects=False, timeout=10)
-                    log_response("响应1", resp1)
+                        log_request("请求1", "GET", login_url, session.headers)
+                        resp1 = session.get(
+                            login_url,
+                            allow_redirects=False,
+                            verify=GlobalVariableOfData.sslVerification,
+                            timeout=10
+                        )
+                        log_response("响应1", resp1)
 
-                    if resp1.status_code in (301, 302, 303, 307, 308):
-                        location = resp1.headers.get('Location')
-                        if location:
-                            log_save(obs.LOG_INFO, f"重定向到: {location}")
-                            log_save(obs.LOG_INFO, "请求2: 跟随重定向 (允许自动重定向)")
-                            log_request("请求2", "GET", location, session.headers)
-                            resp2 = session.get(location, allow_redirects=True, timeout=10)
-                            log_response("响应2", resp2)
+                        if resp1.status_code in (301, 302, 303, 307, 308):
+                            location = resp1.headers.get('Location')
+                            if location:
+                                log_request("请求2", "GET", location, session.headers)
+                                resp2 = session.get(
+                                    location,
+                                    allow_redirects=True,
+                                    verify=GlobalVariableOfData.sslVerification,
+                                    timeout=10
+                                )
+                                log_response("响应2", resp2)
+                            else:
+                                log_save(obs.LOG_ERROR, "重定向响应缺少 Location 头")
+                                should_stop = True
+                                return
                         else:
-                            log_save(obs.LOG_ERROR, "重定向响应缺少 Location 头")
-                            should_stop = True
-                            return
-                    else:
-                        # 如果没有重定向，尝试直接访问 gourl（从 resp1 或解析 login_url 获取）
-                        log_save(obs.LOG_INFO, "未收到重定向，尝试直接访问 gourl")
-                        # 从 login_url 中提取 gourl 参数
-                        parsed = urllib.parse.urlparse(login_url)
-                        query = urllib.parse.parse_qs(parsed.query)
-                        gourl = query.get('gourl', ['https://www.bilibili.com'])[0]
-                        log_save(obs.LOG_INFO, f"gourl: {gourl}")
-                        log_request("请求2", "GET", gourl, session.headers)
-                        resp2 = session.get(gourl, allow_redirects=True, timeout=10)
-                        log_response("响应2", resp2)
+                            parsed = urllib.parse.urlparse(login_url)
+                            query = urllib.parse.parse_qs(parsed.query)
+                            gourl = query.get('gourl', ['https://www.bilibili.com'])[0]
+                            log_request("请求2", "GET", gourl, session.headers)
+                            resp2 = session.get(
+                                gourl,
+                                allow_redirects=True,
+                                verify=GlobalVariableOfData.sslVerification,
+                                timeout=10
+                            )
+                            log_response("响应2", resp2)
 
-                    # 获取完整的 cookies
-                    cookies_dict = session.cookies.get_dict()
+                        cookies_dict = session.cookies.get_dict()
+
                     log_save(obs.LOG_INFO, f"获取到的完整 Cookies 键: {list(cookies_dict.keys())}")
 
-                    # 提取必需字段
                     cookies = {
                         'DedeUserID': cookies_dict.get('DedeUserID', ''),
                         'DedeUserID__ckMd5': cookies_dict.get('DedeUserID__ckMd5', ''),
@@ -12244,53 +11974,55 @@ class ButtonFunction:
                         'buvid3': cookies_dict.get('buvid3', ''),
                         'b_nut': cookies_dict.get('b_nut', ''),
                     }
-                    # 补全其他字段（如果有）
                     for k, v in cookies_dict.items():
                         if k not in cookies:
                             cookies[k] = v
 
-                    # 验证关键字段
+                    # 若缺少 buvid3 或 b_nut，自动通过 ImproveCookies 补全
+                    if not cookies.get('buvid3') or not cookies.get('b_nut'):
+                        try:
+                            buvid_res = get_i_c().fetch_buvid3_and_bnut()
+                            if buvid_res.get("success") and buvid_res.get("data"):
+                                cookies['buvid3'] = cookies.get('buvid3') or buvid_res['data'].get('buvid3', '')
+                                cookies['b_nut'] = cookies.get('b_nut') or buvid_res['data'].get('b_nut', '')
+                            if not cookies.get('buvid3'):
+                                spi_res = get_i_c().get_buvid_info()
+                                if spi_res.get("success") and spi_res.get("data"):
+                                    cookies['buvid3'] = spi_res['data'].get('b_3', '')
+                        except Exception as supplement_err:
+                            log_save(obs.LOG_WARNING, f"补全 buvid3/b_nut 失败: {supplement_err}")
+
+                    # 统一对关键 Cookie 字段做 URL 解码，避免更新旧账号或新增账号时出现二次编码
+                    for field_name in ('SESSDATA', 'DedeUserID__ckMd5', 'bili_jct', 'buvid3', 'b_nut'):
+                        if cookies.get(field_name):
+                            cookies[field_name] = urllib.parse.unquote(cookies[field_name])
+
                     required_basic = ['DedeUserID', 'SESSDATA', 'bili_jct']
                     missing = [k for k in required_basic if not cookies.get(k)]
                     if missing:
                         log_save(obs.LOG_ERROR, f"提取的 Cookie 不完整，缺少: {', '.join(missing)}")
-                        log_save(obs.LOG_INFO, f"当前 cookies: {cookies}")
+                        log_save(obs.LOG_INFO, f"当前已获取 Cookie 键: {list(cookies.keys())}")
                         should_stop = True
                         return
 
-                    uid = cookies['DedeUserID']
+                    uid = str(cookies['DedeUserID'])
                     log_save(obs.LOG_INFO, f"✅ 扫码登录成功，用户ID: {uid}")
 
-                    # 调用账户管理器保存/更新用户
-                    # 获取额外的 buvid3 / buvid4 / b_nut（如果需要，也可以从 cookies 中获取）
-                    # 如果某些字段缺失，可以使用备用生成（此处省略，可参照新版 ImproveCookies）
-                    # 直接保存用户
-                    all_users = [u["user_id"] for u in get_b_u_c_m().get_all_users()["data"]["users"]]
-                    if str(uid) in all_users:
+                    all_users = [u["user_id"] for u in get_b_u_c_m().get_all_users().get("data", {}).get("users", [])]
+                    if uid in all_users:
                         get_b_u_c_m().update_user(cookies, False)
                         log_save(obs.LOG_INFO, f"用户 {uid} 已更新")
                     else:
-                        # 需要解码的字段列表（可根据实际情况扩展）
-                        fields_to_decode = ['SESSDATA', 'DedeUserID__ckMd5', 'bili_jct', 'buvid3', 'b_nut']
-                        for field in fields_to_decode:
-                            if field in cookies and cookies[field]:
-                                cookies[field] = urllib.parse.unquote(cookies[field])
-
-                        # 经过解码后，SESSDATA 中的 %2C 会变为 , ，%2A 变为 *
-                        # 现在再保存账户
-                        uid = cookies['DedeUserID']
-                        all_users = [u["user_id"] for u in get_b_u_c_m().get_all_users()["data"]["users"]]
-                        if str(uid) in all_users:
-                            get_b_u_c_m().update_user(cookies, False)
+                        add_res = get_b_u_c_m().add_user(cookies)
+                        if add_res.get("success"):
+                            log_save(obs.LOG_INFO, f"用户 {uid} 已添加")
                         else:
-                            get_b_u_c_m().add_user(cookies)
-                        log_save(obs.LOG_INFO, f"用户 {uid} 已添加")
-                        # 如果当前没有默认用户，设为默认
+                            log_save(obs.LOG_ERROR, f"添加用户 {uid} 失败: {add_res.get('message', '')}")
                         if not get_b_u_c_m().get_default_user_id():
                             get_b_u_c_m().set_default_user(uid)
 
-                    # 清除二维码图片，停止轮询
                     GlobalVariableOfData.loginQRCodePillowImg = None
+                    clear_cache()
                     should_stop = True
                     return
 
@@ -12299,8 +12031,6 @@ class ButtonFunction:
                     GlobalVariableOfData.loginQRCodePillowImg = None
                     should_stop = True
                     return
-
-                # 其他状态（86090, 86101 等）继续轮询
 
             except Exception as e:
                 log_save(obs.LOG_ERROR, f"轮询回调异常: {str(e)}")
@@ -12319,11 +12049,6 @@ class ButtonFunction:
         """
         显示二维码图片
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
         if GlobalVariableOfData.loginQRCodePillowImg:
             log_save(obs.LOG_INFO, f"有可展示的登录二维码图片，展示登录二维码图片")
             GlobalVariableOfData.loginQRCodePillowImg.show()
@@ -12337,38 +12062,23 @@ class ButtonFunction:
         """
         删除用户
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
         uid = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'uid_comboBox')
-        if uid in ["-1"]:
+        if not uid or uid in ["-1"]:
             log_save(obs.LOG_ERROR, "请选择一个账号")
             return False
-        # ＝＝＝＝＝＝＝＝＝＝＝
-        # ＝     删除      ＝
-        # ＝＝＝＝＝＝＝＝＝＝＝
         log_save(obs.LOG_INFO, f"即将删除的账号：{uid}")
-        if get_b_u_c_m().get_default_user_id() == uid:
+        was_default = (str(get_b_u_c_m().get_default_user_id()) == str(uid))
+        if was_default:
             get_b_u_c_m().clear_default_user()
         get_b_u_c_m().delete_user(uid)
 
         clear_cache()
-
-        # 更新脚本控制台中的控件
-        if get_b_u_c_m().get_default_user_id() == uid:
-            GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
-        else:
-            GlobalVariableOfData.update_widget_for_props_dict = {
-                "account_props": widget.props_Collection["account_props"]
-            }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        target_props = (
+            widget.props_Collection
+            if was_default
+            else {"account_props": widget.props_Collection["account_props"]}
+        )
+        ButtonFunction._refresh_ui(target_props)
         return True
 
     @staticmethod
@@ -12376,11 +12086,6 @@ class ButtonFunction:
         """
         备份用户
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
         pass
 
     @staticmethod
@@ -12388,11 +12093,6 @@ class ButtonFunction:
         """
         恢复用户
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
         pass
 
     @staticmethod
@@ -12400,62 +12100,39 @@ class ButtonFunction:
         """
         登出
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        uid = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'uid_comboBox')
-        if uid in ["-1"]:
+        default_uid = get_b_u_c_m().get_default_user_id()
+        if not default_uid:
             log_save(obs.LOG_ERROR, "未登陆账号")
             return False
-        # ＝＝＝＝＝＝＝＝＝＝＝＝
-        # 　　　　登出        ＝
-        # ＝＝＝＝＝＝＝＝＝＝＝＝
-        # 移除默认账户
-        log_save(obs.LOG_INFO, f"即将登出的账号：{uid}")
+        log_save(obs.LOG_INFO, f"即将登出的账号：{default_uid}")
         clear_default_user_result = get_b_u_c_m().clear_default_user()
         log_save(obs.LOG_INFO, f"{clear_default_user_result['message']}")
         clear_cache()
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        ButtonFunction._refresh_ui(widget.props_Collection)
         return True
 
     @staticmethod
     def button_function_opened_room(*args):
         """创建直播间"""
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        # 开通直播间
-        create_live_room_return = get_b_csrf_a().create_live_room()
+        b_csrf_a = get_b_csrf_a()
+        if not b_csrf_a:
+            log_save(obs.LOG_ERROR, "未登录账号，无法开通直播间")
+            return False
+        create_live_room_return = b_csrf_a.create_live_room()
         log_save(obs.LOG_INFO, f"开通直播间返回值: {create_live_room_return}")
-        # 处理API响应
         code = create_live_room_return.get("api_code", -1)
         message = create_live_room_return.get("message", "未知错误")
         if code == 0:
-            # 成功开通，返回房间号
-            room_id = create_live_room_return.get("data", {}).get("roomID", "")
+            room_id = (create_live_room_return.get("data") or {}).get("roomID", "")
             if not room_id:
                 log_save(obs.LOG_INFO, "API返回了空房间号")
-            log_save(obs.LOG_INFO, room_id)
+            log_save(obs.LOG_INFO, str(room_id))
         elif code == 1531193016:
-            # 已经创建过直播间
             log_save(obs.LOG_INFO, "已经创建过直播间")
         elif code == -802:
             log_save(obs.LOG_INFO, "未实名认证，请使用B站手机端登陆账号扫码认证")
             ButtonFunction.button_function_real_name_authentication()
         else:
-            # 其他错误
             log_save(obs.LOG_INFO, f"开通直播间失败: {message} (代码: {code})")
 
         clear_cache()
@@ -12464,25 +12141,15 @@ class ButtonFunction:
     @staticmethod
     def button_function_real_name_authentication(*args):
         """实名认证"""
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        # 获取登录用户的uid
         uid = get_b_u_c_m().get_default_user_id()
         log_save(obs.LOG_INFO, f"获取登录用户的uid：{uid}")
-        # 获取人脸认证的链接
-        qr_url = f"https://account.bilibili.com/h5/account-h5/middle-redirect?mid={uid}"
-        log_save(obs.LOG_INFO, f"获取实名认证的链接：{qr_url}")
         if uid:
-            # 获取二维码对象
+            qr_url = f"https://account.bilibili.com/h5/account-h5/middle-redirect?mid={uid}"
+            log_save(obs.LOG_INFO, f"获取实名认证的链接：{qr_url}")
             qr = Tools.qr_text8pil_img(qr_url)
             qr['img'].show()
         else:
-            log_save(obs.LOG_ERROR, f"未登录")
-
-        clear_cache()
+            log_save(obs.LOG_ERROR, "未登录")
         return False
 
     @staticmethod
@@ -12490,92 +12157,72 @@ class ButtonFunction:
         """
         查看直播间封面
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        room_cover_url = get_room_base_info()["cover"]
-        """登录用户直播间封面链接"""
+        base_info = get_room_base_info()
+        room_cover_url = (base_info or {}).get("cover", "")
         log_save(obs.LOG_INFO, f"║║登录账户 的 直播间封面链接：{room_cover_url}")
+        if not room_cover_url:
+            log_save(obs.LOG_WARNING, "未获取到直播间封面链接")
+            return False
 
-        Headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                          '(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3'
-        }
-
-        # # 获取'默认账户'直播间的基础信息
-        room_cover_pillow_img = Tools.url2pillow_image(room_cover_url, Headers, GlobalVariableOfData.sslVerification)[
-            "PilImg"]
-        log_save(obs.LOG_INFO, f"显示16:9封面")
-        log_save(obs.LOG_INFO, f"格式: {room_cover_pillow_img.format}，尺寸: {room_cover_pillow_img.size}")
+        headers = {'User-Agent': _DEFAULT_BROWSER_UA}
+        img_res = Tools.url2pillow_image(room_cover_url, headers, GlobalVariableOfData.sslVerification)
+        room_cover_pillow_img = img_res.get("PilImg") if img_res else None
+        if room_cover_pillow_img is None:
+            log_save(obs.LOG_ERROR, f"下载直播间封面失败: {img_res.get('Message', '') if img_res else '未知错误'}")
+            return False
+        log_save(obs.LOG_INFO, f"显示16:9封面，格式: {room_cover_pillow_img.format}，尺寸: {room_cover_pillow_img.size}")
         room_cover_pillow_img.show()
-        # room_cover_pillow_img0403 = Tools.pil_image2central_proportion_cutting(room_cover_pillow_img, 4 / 3)
-        # log_save(obs.LOG_INFO, f"展示4:3图片")
-        # log_save(obs.LOG_INFO, f"格式: {room_cover_pillow_img0403.format}，尺寸: {room_cover_pillow_img0403.size}")
-        # room_cover_pillow_img0403.show()
-
-        clear_cache()
         return False
 
     @staticmethod
     def button_function_update_room_cover(*args):
         """上传直播间封面"""
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        # 获取文件对话框内容
+        b_csrf_a = get_b_csrf_a()
+        if not b_csrf_a:
+            log_save(obs.LOG_ERROR, "未登录账号，无法上传直播间封面")
+            return False
         widget.PathBox.roomCover.Text = obs.obs_data_get_string(
             GlobalVariableOfData.script_settings, widget.PathBox.roomCover.Name
         )
         log_save(obs.LOG_INFO, f"获得图片文件：{widget.PathBox.roomCover.Text}")
-        if widget.PathBox.roomCover.Text:
-            pil_image = Image.open(widget.PathBox.roomCover.Text)
-            log_save(obs.LOG_INFO, f"图片文件PIL_Image实例化，当前文件大小(宽X高)：{pil_image.size}")
-            pil_image1609 = Tools.pil_image2central_proportion_cutting(pil_image, 16 / 9)
-            pil_image1609_w, pil_image1609_h = pil_image1609.size
-            log_save(obs.LOG_INFO, f"图片16:9裁切后大小(宽X高)：{pil_image1609.size}")
-            pil_image1609zooming_width1020 = pil_image1609 if pil_image1609_w < 1020 else Tools.pil_image2zooming(
-                pil_image1609,
-                4,
-                target_width=1020
-            )
-            log_save(obs.LOG_INFO, f"限制宽<1020，进行缩放，缩放后大小：{pil_image1609zooming_width1020.size}")
-            pil_image1609 = Tools.pil_image2central_proportion_cutting(pil_image1609zooming_width1020, 16 / 9)
-            log_save(obs.LOG_INFO, f"缩放后图片16:9裁切后大小(宽X高)：{pil_image1609.size}")
-            pil_image0403 = Tools.pil_image2central_proportion_cutting(pil_image1609zooming_width1020, 4 / 3)
-            log_save(obs.LOG_INFO, f"缩放后图片4:3裁切后大小(宽X高)：{pil_image0403.size}")
-
-            log_save(obs.LOG_INFO, f"图片二进制化")
-            pil_image1609zooming_width1020_binary = Tools.pil_image2binary(pil_image1609zooming_width1020,
-                                                                           img_format="JPEG",
-                                                                           compress_level=0)
-            # 上传封面图片返回
-            upload_cover_return = get_b_csrf_a().upload_cover(pil_image1609zooming_width1020_binary)
-            log_save(obs.LOG_INFO, f"上传封面返回：{upload_cover_return}")
-            if upload_cover_return["success"]:
-                # log_save(obs.LOG_INFO, f"展示4:3图片")
-                # pil_image0403.show()
-                log_save(obs.LOG_INFO, f"展示16:9图片")
-                pil_image1609.show()
-                log_save(obs.LOG_INFO, f"上传封面成功")
-                # 获得封面图片链接
-                cover_url = upload_cover_return['data']['location']
-                log_save(obs.LOG_INFO, f"获得封面链接：{cover_url}")
-                update_cover_return = get_b_csrf_a().update_cover(cover_url)
-                log_save(obs.LOG_INFO, f"更改封面返回：{upload_cover_return}")
-                if update_cover_return["success"]:
-                    log_save(obs.LOG_INFO, f"更改封面成功")
-                else:
-                    log_save(obs.LOG_ERROR, f"更改封面失败：{update_cover_return['message']}")
-                    return False
-            else:
-                log_save(obs.LOG_ERROR, f"上传封面失败：{upload_cover_return['message']}")
-                return False
-        else:
+        if not widget.PathBox.roomCover.Text:
             log_save(obs.LOG_WARNING, "未获取到图片")
+            return False
+
+        try:
+            with Image.open(widget.PathBox.roomCover.Text) as pil_image:
+                log_save(obs.LOG_INFO, f"图片文件PIL_Image实例化，当前文件大小(宽X高)：{pil_image.size}")
+                pil_image1609 = Tools.pil_image2central_proportion_cutting(pil_image, 16 / 9)
+            pil_image1609_w, _ = pil_image1609.size
+            log_save(obs.LOG_INFO, f"图片16:9裁切后大小(宽X高)：{pil_image1609.size}")
+            if pil_image1609_w > 1020:
+                pil_image1609 = Tools.pil_image2zooming(pil_image1609, 4, target_width=1020)
+                log_save(obs.LOG_INFO, f"限制宽<=1020，进行缩放，缩放后大小：{pil_image1609.size}")
+            log_save(obs.LOG_INFO, "图片二进制化")
+            cover_binary = Tools.pil_image2binary(pil_image1609, img_format="JPEG", compress_level=0)
+        except Exception as e:
+            log_save(obs.LOG_ERROR, f"处理封面图片失败：{e}")
+            return False
+
+        upload_cover_return = b_csrf_a.upload_cover(cover_binary)
+        log_save(obs.LOG_INFO, f"上传封面返回：{upload_cover_return}")
+        if not upload_cover_return.get("success"):
+            log_save(obs.LOG_ERROR, f"上传封面失败：{upload_cover_return.get('message', '')}")
+            return False
+
+        log_save(obs.LOG_INFO, "展示16:9图片")
+        pil_image1609.show()
+        cover_url = (upload_cover_return.get('data') or {}).get('location', '')
+        if not cover_url:
+            log_save(obs.LOG_ERROR, "上传封面成功但未返回封面链接")
+            return False
+        log_save(obs.LOG_INFO, f"获得封面链接：{cover_url}")
+        update_cover_return = b_csrf_a.update_cover(cover_url)
+        log_save(obs.LOG_INFO, f"更改封面返回：{update_cover_return}")
+        if update_cover_return.get("success"):
+            log_save(obs.LOG_INFO, "更改封面成功")
+        else:
+            log_save(obs.LOG_ERROR, f"更改封面失败：{update_cover_return.get('message', '')}")
             return False
 
         clear_cache()
@@ -12584,251 +12231,171 @@ class ButtonFunction:
     @staticmethod
     def button_function_face_auth(*args):
         """展示人脸认证的二维码"""
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        # 获取登录用户的uid
         uid = get_b_u_c_m().get_default_user_id()
         log_save(obs.LOG_INFO, f"获取登录用户的uid：{uid}")
-        # 获取人脸认证的链接
-        qr_url = f"https://www.bilibili.com/blackboard/live/face-auth-middle.html?source_event=400&mid={uid}"
-        log_save(obs.LOG_INFO, f"获取人脸认证的链接：{qr_url}")
         if uid:
-            # 获取二维码对象
+            qr_url = f"https://www.bilibili.com/blackboard/live/face-auth-middle.html?source_event=400&mid={uid}"
+            log_save(obs.LOG_INFO, f"获取人脸认证的链接：{qr_url}")
             qr = Tools.qr_text8pil_img(qr_url)
             qr['img'].show()
         else:
-            log_save(obs.LOG_ERROR, f"未登录")
-
-        clear_cache()
+            log_save(obs.LOG_ERROR, "未登录")
         return False
 
     @staticmethod
     def button_function_change_live_room_title(*args):
         """
         更改直播间标题
-        Args:
-        Returns:
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
+        b_csrf_a = get_b_csrf_a()
+        room_id = ButtonFunction._get_active_room_id()
+        if not b_csrf_a or not room_id:
+            log_save(obs.LOG_ERROR, "未登录或无直播间，无法更改直播间标题")
+            return False
         room_title = obs.obs_data_get_string(GlobalVariableOfData.script_settings,
                                              widget.ComboBox.roomCommonTitles.Name)
-        """标题文本框中的文本"""
-
-        turn_title_return = get_b_csrf_a().change_room_title(get_b_s_a_m().get_room_highlight_info()["data"]["room_id"],
-                                                             room_title)
-        """更改标题的返回值"""
+        turn_title_return = b_csrf_a.change_room_title(room_id, room_title)
         log_save(obs.LOG_INFO, f"更改直播间标题返回消息：{turn_title_return}")
-        if turn_title_return['success']:
+        if turn_title_return.get('success'):
             log_save(obs.LOG_INFO, f"直播间标题更改成功: {room_title}")
         else:
-            log_save(obs.LOG_INFO, f"直播间标题更改失败{turn_title_return['message']}")
+            log_save(obs.LOG_INFO, f"直播间标题更改失败{turn_title_return.get('message', '')}")
             return False
         get_c_d_m().add_data(get_b_u_c_m().get_default_user_id(), "title", room_title)
 
         clear_cache()
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = {
-            "live_broadcast_title_props": {"room_Titles_comboBox"}
-        }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        ButtonFunction._refresh_ui({"live_broadcast_title_props": {"room_Titles_comboBox"}})
         return True
 
     @staticmethod
     def button_function_change_live_room_news(*args):
         """
         更改直播间公告
-        Args:
-        Returns:
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
+        b_csrf_a = get_b_csrf_a()
+        room_id = ButtonFunction._get_active_room_id()
+        if not b_csrf_a or not room_id:
+            log_save(obs.LOG_ERROR, "未登录或无直播间，无法更改直播间公告")
+            return False
         room_news_textbox_t = obs.obs_data_get_string(GlobalVariableOfData.script_settings,
                                                       widget.TextBox.roomNews.Name)
-        """公告文本框中的文本"""
-
         try:
-            turn_news_return = \
-            get_b_csrf_a().change_room_news(get_b_s_a_m().get_room_highlight_info()["data"]["room_id"],
-                                            room_news_textbox_t)["api_response"]
-            """更改公告的返回值"""
-        except KeyError as e:
-            log_save(obs.LOG_ERROR, f"直播间公告更改失败，不存在相应的键{e}，公告不能为空")
-            return False
+            res = b_csrf_a.change_room_news(room_id, room_news_textbox_t)
+            turn_news_return = res.get("api_response")
+            if not turn_news_return:
+                log_save(obs.LOG_ERROR, f"直播间公告更改失败：{res.get('error') or res.get('message', '未知错误')}")
+                return False
         except Exception as e:
             log_save(obs.LOG_ERROR, f"直播间公告更改失败{e}")
             return False
+        if turn_news_return.get('code') == 0:
+            log_save(obs.LOG_INFO, f"直播间公告更改成功: {room_news_textbox_t}")
         else:
-            if turn_news_return['code'] == 0:
-                log_save(obs.LOG_INFO, f"直播间公告更改成功: {room_news_textbox_t}")
-            else:
-                log_save(obs.LOG_WARNING, f"直播间公告更改失败{turn_news_return['message']}")
-                return False
+            log_save(obs.LOG_WARNING, f"直播间公告更改失败{turn_news_return.get('message', '')}")
+            return False
 
         widget.TextBox.roomNews.Text = room_news_textbox_t
-
         clear_cache()
         return True
 
     @staticmethod
     def button_function_true_live_room_common_area(*args):
-        """将可 组合框【常用分区】 中的值 映射到 组合框【一级分区】 和 组合框【二级分区】 """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        # #获取 组合框【常用分区】 当前选项的值
+        """将 组合框【常用分区】 中的值 映射到 组合框【一级分区】 和 组合框【二级分区】 """
         room_common_areas_combobox_value = obs.obs_data_get_string(
             GlobalVariableOfData.script_settings, widget.ComboBox.roomCommonAreas.Name
         )
         log_save(obs.LOG_INFO, f"获取 组合框【常用分区】 当前选项的值: {room_common_areas_combobox_value}")
-        if room_common_areas_combobox_value == "-1":
-            log_save(obs.LOG_INFO, f"无常用分区")
+        if not room_common_areas_combobox_value or room_common_areas_combobox_value == "-1":
+            log_save(obs.LOG_INFO, "无常用分区")
             return False
-        room_common_parent_area_id = list(json.loads(room_common_areas_combobox_value).keys())[0]
-        log_save(obs.LOG_INFO, f"获取 常用分区 父分区id: {room_common_parent_area_id}")
-        room_common_sub_area_id = list(json.loads(room_common_areas_combobox_value).values())[0]
-        log_save(obs.LOG_INFO, f"获取 常用分区 子分区id: {room_common_sub_area_id}")
+        try:
+            parsed_area = json.loads(room_common_areas_combobox_value)
+            room_common_parent_area_id, room_common_sub_area_id = next(iter(parsed_area.items()))
+        except Exception as e:
+            log_save(obs.LOG_ERROR, f"解析常用分区失败: {e}")
+            return False
+        log_save(obs.LOG_INFO, f"获取 常用分区 父分区id: {room_common_parent_area_id}, 子分区id: {room_common_sub_area_id}")
 
-        # 更新 组合框【一级分区】
         obs.obs_data_set_string(
-            GlobalVariableOfData.script_settings, widget.ComboBox.roomParentArea.Name, room_common_parent_area_id
+            GlobalVariableOfData.script_settings, widget.ComboBox.roomParentArea.Name, str(room_common_parent_area_id)
         )
-        # 主动触发组合框【一级分区】变动的回调函数
-        obs.obs_property_modified(widget.ComboBox.roomParentArea.Obj, GlobalVariableOfData.script_settings)
+        if widget.ComboBox.roomParentArea.Obj is not None:
+            obs.obs_property_modified(widget.ComboBox.roomParentArea.Obj, GlobalVariableOfData.script_settings)
 
-        # 更新 组合框【二级分区】
         obs.obs_data_set_string(
-            GlobalVariableOfData.script_settings, widget.ComboBox.roomSubArea.Name, room_common_sub_area_id
+            GlobalVariableOfData.script_settings, widget.ComboBox.roomSubArea.Name, str(room_common_sub_area_id)
         )
         return True
 
     @staticmethod
     def button_function_start_parent_area(*args):
-        """确认一级分区"""
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-
-        # #获取 组合框【一级分区】 当前选项的值
+        """确认一级分区（优先复用缓存分区表，避免重复下载 150KB 分区数据）"""
         parent_live_area_combobox_value = obs.obs_data_get_string(
             GlobalVariableOfData.script_settings, widget.ComboBox.roomParentArea.Name
         )
-        """组合框【一级分区】 当前选项的值"""
-        if parent_live_area_combobox_value in ["-1"]:
+        if not parent_live_area_combobox_value or parent_live_area_combobox_value in ["-1"]:
             log_save(obs.LOG_WARNING, "请选择一级分区")
             return False
 
-        # 获取B站直播分区信息
-        area_obj_data_list = get_b_a_g().get_area_obj_list()
-
-        # 获取 登录账户 的 直播间父分区 对应的 直播间子分区数据
+        area_obj_data_list = get_area_obj_data_list() or get_b_a_g().get_area_obj_list()
         sub_live_area_name4sub_live_area_id = {}
-        for AreaObjData in area_obj_data_list["data"]:
+        for AreaObjData in (area_obj_data_list.get("data") or []) if isinstance(area_obj_data_list, dict) else []:
             if str(parent_live_area_combobox_value) == str(AreaObjData["id"]):
-                for subAreaObj in AreaObjData["list"]:
+                for subAreaObj in AreaObjData.get("list", []):
                     sub_live_area_name4sub_live_area_id[str(subAreaObj["id"])] = subAreaObj["name"]
                 break
-        log_save(obs.LOG_INFO, f"子分区数据临时更新{sub_live_area_name4sub_live_area_id}")
+        log_save(obs.LOG_INFO, f"子分区数据临时更新：共 {len(sub_live_area_name4sub_live_area_id)} 个子分区")
 
-        # 清空二级分区组合框
-        obs.obs_property_list_clear(widget.ComboBox.roomSubArea.Obj)
-        # 向二级分区组合框中添加选项
-        for common_area_id_dict_str in sub_live_area_name4sub_live_area_id:
-            if common_area_id_dict_str != widget.ComboBox.roomSubArea.Value:
-                obs.obs_property_list_add_string(
-                    widget.ComboBox.roomSubArea.Obj,
-                    sub_live_area_name4sub_live_area_id[common_area_id_dict_str],
-                    common_area_id_dict_str
+        if widget.ComboBox.roomSubArea.Obj is not None:
+            obs.obs_property_list_clear(widget.ComboBox.roomSubArea.Obj)
+            for sub_area_id, sub_area_name in sub_live_area_name4sub_live_area_id.items():
+                if sub_area_id != widget.ComboBox.roomSubArea.Value:
+                    obs.obs_property_list_add_string(widget.ComboBox.roomSubArea.Obj, sub_area_name, sub_area_id)
+                else:
+                    obs.obs_property_list_insert_string(
+                        widget.ComboBox.roomSubArea.Obj,
+                        0,
+                        sub_area_name,
+                        sub_area_id
+                    )
+            if obs.obs_property_list_item_count(widget.ComboBox.roomSubArea.Obj) > 0:
+                first_sub_id = obs.obs_property_list_item_string(widget.ComboBox.roomSubArea.Obj, 0) or ""
+                obs.obs_data_set_string(
+                    GlobalVariableOfData.script_settings,
+                    widget.ComboBox.roomSubArea.Name,
+                    first_sub_id
                 )
-            else:
-                obs.obs_property_list_insert_string(
-                    widget.ComboBox.roomSubArea.Obj,
-                    0,
-                    widget.ComboBox.roomSubArea.Text,
-                    widget.ComboBox.roomSubArea.Value)
-        obs.obs_data_set_string(
-            GlobalVariableOfData.script_settings,
-            widget.ComboBox.roomSubArea.Name,
-            obs.obs_property_list_item_string(widget.ComboBox.roomSubArea.Obj, 0)
-        )
-
-        clear_cache()
         return True
 
     @staticmethod
     def button_function_start_sub_area(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
+        b_csrf_a = get_b_csrf_a()
+        room_id = ButtonFunction._get_active_room_id()
+        if not b_csrf_a or not room_id:
+            log_save(obs.LOG_ERROR, "未登录或无直播间，无法更改直播间分区")
+            return False
 
-        # #获取 组合框【一级分区】 当前选项的值
-        parent_live_area_combobox_value = obs.obs_data_get_string(
-            GlobalVariableOfData.script_settings, widget.ComboBox.roomParentArea.Name
-        )
-        """组合框【一级分区】 当前选项的值"""
-        # #获取 组合框【二级分区】 当前选项的值
         sub_live_area_combobox_value = obs.obs_data_get_string(
             GlobalVariableOfData.script_settings, widget.ComboBox.roomSubArea.Name
         )
-
-        change_room_area_return = get_b_csrf_a().change_room_area(
-            get_b_s_a_m().get_room_highlight_info()["data"]["room_id"], int(sub_live_area_combobox_value))
-        log_save(obs.LOG_INFO, f"更新直播间分区返回：{change_room_area_return}")
-        if change_room_area_return["success"]:
-            log_save(obs.LOG_INFO, f"直播间分区更改成功: {sub_live_area_combobox_value}")
-        else:
-            if change_room_area_return["api_code"] == 60024:
-                ButtonFunction.button_function_face_auth()
-            log_save(obs.LOG_WARNING, f"直播间分区更改失败：{change_room_area_return['message']}")
+        if not sub_live_area_combobox_value or sub_live_area_combobox_value == "-1" or not str(sub_live_area_combobox_value).isdigit():
+            log_save(obs.LOG_WARNING, "请选择有效的二级分区")
             return False
 
-        # 更改默认常用直播间分区
-        common_areas_text = list(get_common_area_id_dict_str4common_area_name_dict_str().keys())[0]
-        widget.ComboBox.roomCommonAreas.Text = common_areas_text
-        common_areas_value = list(get_common_area_id_dict_str4common_area_name_dict_str().values())[0]
-        widget.ComboBox.roomCommonAreas.Value = common_areas_value
-        widget.ComboBox.roomCommonAreas.Dictionary = get_common_area_id_dict_str4common_area_name_dict_str()
-
-        widget.ComboBox.roomParentArea.Text = get_area()["parent_area_name"]
-        widget.ComboBox.roomParentArea.Value = get_area()["parent_area_id"]
-
-        widget.ComboBox.roomSubArea.Text = get_area()["area_name"]
-        widget.ComboBox.roomSubArea.Value = get_sub_live_area_name4sub_live_area_id()[str(get_area()["area_name"])]
-        widget.ComboBox.roomSubArea.Dictionary = get_sub_live_area_name4sub_live_area_id()
+        change_room_area_return = b_csrf_a.change_room_area(room_id, int(sub_live_area_combobox_value))
+        log_save(obs.LOG_INFO, f"更新直播间分区返回：{change_room_area_return}")
+        if change_room_area_return.get("success"):
+            log_save(obs.LOG_INFO, f"直播间分区更改成功: {sub_live_area_combobox_value}")
+        else:
+            if change_room_area_return.get("api_code") == 60024:
+                ButtonFunction.button_function_face_auth()
+            log_save(obs.LOG_WARNING, f"直播间分区更改失败：{change_room_area_return.get('message', '')}")
+            return False
 
         clear_cache()
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = {
-            "live_streaming_section_props": widget.props_Collection["live_streaming_section_props"],
-        }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        ButtonFunction._refresh_ui(
+            {"live_streaming_section_props": widget.props_Collection["live_streaming_section_props"]}
+        )
         return True
 
     @staticmethod
@@ -12836,13 +12403,7 @@ class ButtonFunction:
         """
         跳转直播间后台网页
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
         log_save(obs.LOG_INFO, f"即将跳转到网页{widget.Button.bliveWebJump.Url}")
-        pass
 
     # ____________________-------------------____________________---------------------_______________________---------------
     @staticmethod
@@ -12850,123 +12411,101 @@ class ButtonFunction:
         """
         开始直播
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        # 获取二级分区id
-        sub_live_area_combobox_value = widget.ComboBox.roomSubArea.Value
-        # 获取开播平台
+        b_csrf_a = get_b_csrf_a()
+        room_id = ButtonFunction._get_active_room_id()
+        if not b_csrf_a or not room_id:
+            log_save(obs.LOG_ERROR, "未登录或无直播间，无法开始直播")
+            return False
+
+        sub_live_area_combobox_value = obs.obs_data_get_string(
+            GlobalVariableOfData.script_settings, widget.ComboBox.roomSubArea.Name
+        ) or widget.ComboBox.roomSubArea.Value
+        if not sub_live_area_combobox_value or not str(sub_live_area_combobox_value).isdigit():
+            log_save(obs.LOG_ERROR, f"无效的二级分区 ID: {sub_live_area_combobox_value}")
+            return False
+
         live_streaming_platform = obs.obs_data_get_string(
             GlobalVariableOfData.script_settings, widget.ComboBox.liveStreamingPlatform.Name
-        )
+        ) or "pc_link"
         log_save(obs.LOG_INFO, f"使用【{live_streaming_platform}】平台 在【{sub_live_area_combobox_value}】分区 开播")
 
-        start_live = get_b_csrf_a().start_live(get_b_s_a_m().get_room_highlight_info()["data"]["room_id"],
-                                               int(sub_live_area_combobox_value), live_streaming_platform)
+        start_live = b_csrf_a.start_live(room_id, int(sub_live_area_combobox_value), live_streaming_platform)
         log_save(obs.LOG_INFO, f"开播返回：{start_live}")
-        if start_live["success"]:
-            log_save(obs.LOG_INFO, f"开播成功。")
+        if start_live.get("success"):
+            log_save(obs.LOG_INFO, "开播成功。")
         else:
-            if start_live["api_code"] == 60024:
+            if start_live.get("api_code") == 60024:
                 ButtonFunction.button_function_face_auth()
-            log_save(obs.LOG_ERROR, f"开播失败：【{start_live['message']}】。")
-            return True
+            log_save(obs.LOG_ERROR, f"开播失败：【{start_live.get('message', '')}】。")
+            return False
 
-        widget.ComboBox.liveStreamingPlatform.Text = list(widget.ComboBox.liveStreamingPlatform.Dictionary.keys())[
-            list(widget.ComboBox.liveStreamingPlatform.Dictionary.values()).index(live_streaming_platform)]
+        platform_dict = widget.ComboBox.liveStreamingPlatform.Dictionary
+        widget.ComboBox.liveStreamingPlatform.Text = next(
+            (k for k, v in platform_dict.items() if v == live_streaming_platform),
+            widget.ComboBox.liveStreamingPlatform.Text
+        )
         widget.ComboBox.liveStreamingPlatform.Value = live_streaming_platform
 
-        # 推流地址
-        rtmp_server = start_live["data"]["rtmp"]["addr"]
+        rtmp_info = (start_live.get("data") or {}).get("rtmp") or {}
+        rtmp_server = rtmp_info.get("addr", "")
+        rtmp_push_code = rtmp_info.get("code", "")
         log_save(obs.LOG_INFO, f"B站rtmp推流地址：{rtmp_server}")
-        # rtmp推流码
-        rtmp_push_code = start_live["data"]["rtmp"]["code"]
-        log_save(obs.LOG_INFO, f"B站rtmp推流码：{rtmp_push_code}")
-        # 复制 rtmp推流码 到剪贴板
-        cb.copy(rtmp_push_code)
-        log_save(obs.LOG_INFO, f"已将rtmp推流码复制到剪贴板")
+        if rtmp_push_code:
+            cb.copy(rtmp_push_code)
+            log_save(obs.LOG_INFO, "已将rtmp推流码复制到剪贴板")
 
-        # 获取当前流服务
         streaming_service = obs.obs_frontend_get_streaming_service()
-        # 获取当前流服务设置
-        streaming_service_settings = obs.obs_service_get_settings(streaming_service)
-        currently_service_string = obs.obs_data_get_string(streaming_service_settings, "service")
-        log_save(obs.LOG_INFO, f"目前obs的推流服务：【{currently_service_string}】")
-        currently_rtmp_server = obs.obs_data_get_string(streaming_service_settings, "server")
-        log_save(obs.LOG_INFO, f"目前obs的rtmp推流地址：【{currently_rtmp_server}】")
-        currently_rtmp_push_code = obs.obs_data_get_string(streaming_service_settings, "key")
-        log_save(obs.LOG_INFO, f"目前obs的rtmp推流码：【{currently_rtmp_push_code}】")
-        log_save(obs.LOG_INFO, f"obs推流状态：{obs.obs_frontend_streaming_active()}")
-        if widget.CheckBox.autoFillStreamServer.Bool:
-            if currently_rtmp_push_code == rtmp_push_code and currently_rtmp_server == rtmp_server and currently_service_string == "Bilibili Live - RTMP | 哔哩哔哩直播 - RTMP":
-                log_save(obs.LOG_INFO, f"推流信息未发生变化，准备推流")
-                if obs.obs_frontend_streaming_active():
-                    log_save(obs.LOG_INFO, f"正在推流状态中")
-                else:
-                    if widget.CheckBox.linkStreamLiveStart.Bool:
-                        log_save(obs.LOG_INFO, f"即将开始推流")
-                        GlobalVariableOfData.causeOfTheFrontDeskIncident = "开始直播并复制推流码"
-                        obs.obs_frontend_streaming_start()
-                    else:
-                        log_save(obs.LOG_INFO, "联动推流开播已关闭")
-            else:
-                log_save(obs.LOG_INFO, f"推流信息发生变化，更改推流信息")
-                streaming_active = False
-                # 停止推流
-                if obs.obs_frontend_streaming_active():
-                    streaming_active = True
-                    log_save(obs.LOG_INFO, f"正处于推流状态中，停止推流")
-                    GlobalVariableOfData.causeOfTheFrontDeskIncident = "开始直播并复制推流码"
-                    obs.obs_frontend_streaming_stop()
-                # 写入推流服务
-                obs.obs_data_set_string(streaming_service_settings, "service",
-                                        "Bilibili Live - RTMP | 哔哩哔哩直播 - RTMP")
-                log_save(obs.LOG_INFO, f"向obs写入推流服务：【Bilibili Live - RTMP | 哔哩哔哩直播 - RTMP】")
-                # 写入推流地址
-                obs.obs_data_set_string(streaming_service_settings, "server", rtmp_server)
-                log_save(obs.LOG_INFO, f"向obs写入推流地址：【{rtmp_server}】")
-                # 写入rtmp推流码
-                obs.obs_data_set_string(streaming_service_settings, "key", rtmp_push_code)
-                log_save(obs.LOG_INFO, f"向obs写入rtmp推流码：【{rtmp_push_code}】")
-                # 应用更新
-                obs.obs_service_update(streaming_service, streaming_service_settings)
-                # 检查是否需要重启推流
-                log_save(obs.LOG_INFO, f"准备推流")
-
-                if streaming_active or widget.CheckBox.linkStreamLiveStart.Bool:
-                    if not obs.obs_frontend_streaming_active():
-                        log_save(obs.LOG_INFO, f"开始推流")
-                        GlobalVariableOfData.causeOfTheFrontDeskIncident = "开始直播并复制推流码"
-                        obs.obs_frontend_streaming_start()
+        if streaming_service is not None:
+            streaming_service_settings = obs.obs_service_get_settings(streaming_service)
+            try:
                 currently_service_string = obs.obs_data_get_string(streaming_service_settings, "service")
-                log_save(obs.LOG_INFO, f"目前obs的推流服务：【{currently_service_string}】")
                 currently_rtmp_server = obs.obs_data_get_string(streaming_service_settings, "server")
-                log_save(obs.LOG_INFO, f"目前obs的rtmp推流地址：【{currently_rtmp_server}】")
                 currently_rtmp_push_code = obs.obs_data_get_string(streaming_service_settings, "key")
-                log_save(obs.LOG_INFO, f"目前obs的rtmp推流码：【{currently_rtmp_push_code}】")
-        else:
-            log_save(obs.LOG_INFO, "自动填写直播服务器已关闭")
-        # 释放流服务设置
-        obs.obs_data_release(streaming_service_settings)
-        # 保存到配置文件
-        obs.obs_frontend_save_streaming_service()
+                log_save(obs.LOG_INFO, f"目前obs的推流服务：【{currently_service_string}】，推流状态：{obs.obs_frontend_streaming_active()}")
+                if widget.CheckBox.autoFillStreamServer.Bool:
+                    if (
+                        currently_rtmp_push_code == rtmp_push_code
+                        and currently_rtmp_server == rtmp_server
+                        and currently_service_string == "Bilibili Live - RTMP | 哔哩哔哩直播 - RTMP"
+                    ):
+                        log_save(obs.LOG_INFO, "推流信息未发生变化，准备推流")
+                        if obs.obs_frontend_streaming_active():
+                            log_save(obs.LOG_INFO, "正在推流状态中")
+                        elif widget.CheckBox.linkStreamLiveStart.Bool:
+                            log_save(obs.LOG_INFO, "即将开始推流")
+                            GlobalVariableOfData.causeOfTheFrontDeskIncident = "开始直播并复制推流码"
+                            obs.obs_frontend_streaming_start()
+                        else:
+                            log_save(obs.LOG_INFO, "联动推流开播已关闭")
+                    else:
+                        log_save(obs.LOG_INFO, "推流信息发生变化，更改推流信息")
+                        streaming_active = False
+                        if obs.obs_frontend_streaming_active():
+                            streaming_active = True
+                            log_save(obs.LOG_INFO, "正处于推流状态中，停止推流")
+                            GlobalVariableOfData.causeOfTheFrontDeskIncident = "开始直播并复制推流码"
+                            obs.obs_frontend_streaming_stop()
+                        obs.obs_data_set_string(streaming_service_settings, "service",
+                                                "Bilibili Live - RTMP | 哔哩哔哩直播 - RTMP")
+                        obs.obs_data_set_string(streaming_service_settings, "server", rtmp_server)
+                        obs.obs_data_set_string(streaming_service_settings, "key", rtmp_push_code)
+                        obs.obs_service_update(streaming_service, streaming_service_settings)
+                        if (streaming_active or widget.CheckBox.linkStreamLiveStart.Bool) and not obs.obs_frontend_streaming_active():
+                            log_save(obs.LOG_INFO, "开始推流")
+                            GlobalVariableOfData.causeOfTheFrontDeskIncident = "开始直播并复制推流码"
+                            obs.obs_frontend_streaming_start()
+                else:
+                    log_save(obs.LOG_INFO, "自动填写直播服务器已关闭")
+            finally:
+                obs.obs_data_release(streaming_service_settings)
+            obs.obs_frontend_save_streaming_service()
 
         clear_cache()
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = {
+        ButtonFunction._refresh_ui({
             "props": {widget.Group.account.Name},
             "room_props": {widget.TextBox.roomStatus.Name},
             "live_props": widget.props_Collection["live_props"]
-        }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        })
         return True
 
     @staticmethod
@@ -12974,95 +12513,83 @@ class ButtonFunction:
         """
         复制直播服务器
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        stream_addr = get_b_s_a_m().get_live_stream_info(get_b_s_a_m().get_room_highlight_info()["data"]["room_id"])
-        log_save(obs.LOG_INFO, f"获取直播服务器返回：{stream_addr}")
-        if stream_addr["success"]:
-            log_save(obs.LOG_INFO, f"获取直播服务器成功")
-            log_save(obs.LOG_INFO, f"直播服务器：【{stream_addr['data']['rtmp']['addr']}】")
-            cb.copy(stream_addr['data']['rtmp']['addr'])
-            log_save(obs.LOG_INFO, f"已将 直播服务器 复制到剪贴板")
-        else:
-            log_save(obs.LOG_ERROR, f"获取直播服务器失败：{stream_addr['error']}")
-
-        clear_cache()
-        return True
+        b_s_a_m = get_b_s_a_m()
+        room_id = ButtonFunction._get_active_room_id()
+        if not b_s_a_m or not room_id:
+            log_save(obs.LOG_ERROR, "未登录或无直播间，无法获取直播服务器")
+            return False
+        stream_addr = b_s_a_m.get_live_stream_info(room_id)
+        if stream_addr.get("success"):
+            addr = ((stream_addr.get('data') or {}).get('rtmp') or {}).get('addr', '')
+            if addr:
+                cb.copy(addr)
+                log_save(obs.LOG_INFO, f"已将 直播服务器【{addr}】 复制到剪贴板")
+                return True
+            log_save(obs.LOG_ERROR, "获取直播服务器失败：返回地址为空")
+            return False
+        log_save(obs.LOG_ERROR, f"获取直播服务器失败：{stream_addr.get('error') or stream_addr.get('message', '')}")
+        return False
 
     @staticmethod
     def button_function_rtmp_stream_code_copy(*args):
         """
         复制直播推流码
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        stream_addr = get_b_s_a_m().get_live_stream_info(get_b_s_a_m().get_room_highlight_info()["data"]["room_id"])
-        log_save(obs.LOG_INFO, f"获取直播推流码返回：{stream_addr}")
-        if stream_addr["success"]:
-            log_save(obs.LOG_INFO, f"获取直播推流码成功")
-            log_save(obs.LOG_INFO, f"直播推流码：【{stream_addr['data']['rtmp']['code']}】")
-            cb.copy(stream_addr['data']['rtmp']['code'])
-            log_save(obs.LOG_INFO, f"已将 直播推流码 复制到剪贴板")
-        else:
-            log_save(obs.LOG_ERROR, f"获取直播推流码失败：{stream_addr['message']}")
+        b_s_a_m = get_b_s_a_m()
+        room_id = ButtonFunction._get_active_room_id()
+        if not b_s_a_m or not room_id:
+            log_save(obs.LOG_ERROR, "未登录或无直播间，无法获取直播推流码")
             return False
-
-        clear_cache()
-        return True
+        stream_addr = b_s_a_m.get_live_stream_info(room_id)
+        if stream_addr.get("success"):
+            code = ((stream_addr.get('data') or {}).get('rtmp') or {}).get('code', '')
+            if code:
+                cb.copy(code)
+                log_save(obs.LOG_INFO, "已将 直播推流码 复制到剪贴板")
+                return True
+            log_save(obs.LOG_ERROR, "获取直播推流码失败：返回推流码为空")
+            return False
+        log_save(obs.LOG_ERROR, f"获取直播推流码失败：{stream_addr.get('error') or stream_addr.get('message', '')}")
+        return False
 
     @staticmethod
     def button_function_stop_live(*args):
         """
         结束直播
         """
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
+        b_csrf_a = get_b_csrf_a()
+        room_id = ButtonFunction._get_active_room_id()
+        if not b_csrf_a or not room_id:
+            log_save(obs.LOG_ERROR, "未登录或无直播间，无法结束直播")
+            return False
+
         if widget.CheckBox.linkStreamLiveStop.Bool:
-            # 停止推流
             if obs.obs_frontend_streaming_active():
-                log_save(obs.LOG_INFO, f"停止推流")
+                log_save(obs.LOG_INFO, "停止推流")
                 GlobalVariableOfData.causeOfTheFrontDeskIncident = "结束直播"
                 obs.obs_frontend_streaming_stop()
         else:
             log_save(obs.LOG_INFO, "联动推流停播已关闭")
 
-        # 获取开播平台
-        live_streaming_platform = obs.obs_data_get_string(GlobalVariableOfData.script_settings,
-                                                          'live_streaming_platform_comboBox')
+        live_streaming_platform = obs.obs_data_get_string(
+            GlobalVariableOfData.script_settings, 'live_streaming_platform_comboBox'
+        ) or "pc_link"
         log_save(obs.LOG_INFO, f"在【{live_streaming_platform}】平台 结束直播")
 
-        stop_live = get_b_csrf_a().stop_live(get_b_s_a_m().get_room_highlight_info()["data"]["room_id"],
-                                             live_streaming_platform)
+        stop_live = b_csrf_a.stop_live(room_id, live_streaming_platform)
         log_save(obs.LOG_INFO, f"停播返回：{stop_live}")
-        if stop_live["success"]:
-            log_save(obs.LOG_INFO, f"停播成功。")
+        if stop_live.get("success"):
+            log_save(obs.LOG_INFO, "停播成功。")
         else:
-            log_save(obs.LOG_ERROR, f"停播失败：【{stop_live['message']}】。")
+            log_save(obs.LOG_ERROR, f"停播失败：【{stop_live.get('message', '')}】。")
             return False
 
         clear_cache()
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = {
+        ButtonFunction._refresh_ui({
             "props": {widget.Group.account.Name},
             "room_props": {widget.TextBox.roomStatus.Name},
             "live_props": widget.props_Collection["live_props"]
-        }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        })
         return True
 
     @staticmethod
@@ -13160,10 +12687,15 @@ class ButtonFunction:
 
         # 限制直播时间内范围
         if not (5 <= (live_bookings_day * 24 * 60 + live_bookings_hour * 60 + live_bookings_minute) <= 180 * 24 * 60):
-            log_save(obs.LOG_ERROR, f"直播预约时间需要大于 5min 以及 小于 59day")
+            log_save(obs.LOG_ERROR, "直播预约时间需要大于 5 分钟且不超过 180 天")
             return False
         else:
             log_save(obs.LOG_INFO, f"直播预约时间: {live_bookings_day}天{live_bookings_hour}时{live_bookings_minute}分")
+
+        b_csrf_a = get_b_csrf_a()
+        if not b_csrf_a:
+            log_save(obs.LOG_ERROR, "未登录账号，无法创建直播预约")
+            return False
 
         # 获取直播预约标题
         live_bookings_title = obs.obs_data_get_string(
@@ -13177,7 +12709,7 @@ class ButtonFunction:
         log_save(obs.LOG_INFO, f"直播预约是否发动态: {live_bookings_dynamic_is}")
 
         # 创建直播预约
-        create_reserve_return = get_b_csrf_a().create_reserve(
+        create_reserve_return = b_csrf_a.create_reserve(
             title=live_bookings_title,
             live_plan_start_time=Tools.get_future_timestamp(
                 live_bookings_day,
@@ -13187,65 +12719,45 @@ class ButtonFunction:
             create_dynamic=live_bookings_dynamic_is
         )
         log_save(obs.LOG_INFO, f"创建直播预约返回: {create_reserve_return}")
-        if create_reserve_return['success']:
-            log_save(obs.LOG_INFO, f"创建直播预约成功")
+        if create_reserve_return.get('success'):
+            log_save(obs.LOG_INFO, "创建直播预约成功")
         else:
-            log_save(obs.LOG_ERROR, f"创建直播预约失败: {create_reserve_return['error']}")
-            if create_reserve_return['api_code'] == -400:
+            log_save(obs.LOG_ERROR, f"创建直播预约失败: {create_reserve_return.get('error') or create_reserve_return.get('message', '')}")
+            if create_reserve_return.get('api_code') == -400:
                 log_save(obs.LOG_ERROR, f"直播预约标题错误: 【{live_bookings_title}】")
             return False
 
         clear_cache()
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = {
+        ButtonFunction._refresh_ui({
             "booking_props": {"live_bookings_comboBox"},
             "booking_send_props": widget.props_Collection["booking_send_props"],
-        }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        })
         return True
 
     @staticmethod
     def button_function_cancel_live_appointment(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
         """取消直播预约"""
-        # 获取当前直播预约的sid
+        b_csrf_a = get_b_csrf_a()
+        if not b_csrf_a:
+            log_save(obs.LOG_ERROR, "未登录账号，无法取消直播预约")
+            return False
         live_bookings_sid = obs.obs_data_get_string(
             GlobalVariableOfData.script_settings, widget.ComboBox.liveBookings.Name
         )
         log_save(obs.LOG_INFO, f"当前直播预约的sid: {live_bookings_sid}")
-        if live_bookings_sid in ["-1"]:
-            log_save(obs.LOG_ERROR, f"无直播预约")
+        if not live_bookings_sid or live_bookings_sid in ["-1"] or not str(live_bookings_sid).isdigit():
+            log_save(obs.LOG_ERROR, "无直播预约")
             return False
-        cancel_reserve_return = get_b_csrf_a().cancel_reserve(int(live_bookings_sid))
+        cancel_reserve_return = b_csrf_a.cancel_reserve(int(live_bookings_sid))
         log_save(obs.LOG_INFO, f"取消直播预约返回: {cancel_reserve_return}")
-        if cancel_reserve_return['success']:
-            log_save(obs.LOG_INFO, f"取消直播预约成功")
+        if cancel_reserve_return.get('success'):
+            log_save(obs.LOG_INFO, "取消直播预约成功")
         else:
-            log_save(obs.LOG_ERROR, f"取消直播预约失败: {cancel_reserve_return['error']}")
+            log_save(obs.LOG_ERROR, f"取消直播预约失败: {cancel_reserve_return.get('error') or cancel_reserve_return.get('message', '')}")
             return False
 
         clear_cache()
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = {
-            "booking_props": {"live_bookings_comboBox"}
-        }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        ButtonFunction._refresh_ui({"booking_props": {"live_bookings_comboBox"}})
         return True
 
     @staticmethod
@@ -13353,132 +12865,84 @@ class ButtonFunction:
         return False
 
     @staticmethod
-    def button_function_apply_danmu_css(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
+    def button_function_apply_danmu_css(*args, _refresh: bool = True):
         danmu_web_css_t: str = obs.obs_data_get_string(GlobalVariableOfData.script_settings,
                                                        widget.TextBox.danmuWebCss.Name)
-
+        widget.TextBox.danmuWebCss.Text = danmu_web_css_t
         get_c_d_m().add_data(
             get_b_u_c_m().get_default_user_id(),
             "danmuWebCss",
             danmu_web_css_t,
             1
         )
-
         clear_cache()
-        # -----------------------------------------------------------------------------------------------------------
-        # 更新脚本控制台中的控件-----------------------------------------------------------------------------------------
-        GlobalVariableOfData.update_widget_for_props_dict = {
-            "danmu_props": {
-                widget.TextBox.danmuWebCss.Name,
-            }
-        }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        if _refresh:
+            ButtonFunction._refresh_ui({"danmu_props": {widget.TextBox.danmuWebCss.Name}})
         return False
 
     @staticmethod
-    def button_function_confirm_danmu_wss_port(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        server_prot: str = obs.obs_data_get_string(GlobalVariableOfData.script_settings,
-                                                   widget.TextBox.danmuWssProt.Name)
+    def button_function_confirm_danmu_wss_port(*args, _refresh: bool = True):
+        server_prot: str = obs.obs_data_get_string(
+            GlobalVariableOfData.script_settings,
+            widget.TextBox.danmuWssProt.Name
+        ).strip()
         log_save(obs.LOG_INFO, f"弹幕服务端口：{server_prot}")
-        if not widget.TextBox.danmuWssProt.Text:
-            log_save(obs.LOG_WARNING, "错误: 服务端口不合法")
+        if not server_prot or not server_prot.isdigit() or not (1 <= int(server_prot) <= 65535):
+            log_save(obs.LOG_WARNING, "错误: 服务端口不合法（需为 1-65535 的数字）")
             return False
+        widget.TextBox.danmuWssProt.Text = server_prot
         get_c_d_m().add_data(get_b_u_c_m().get_default_user_id(), "danmuWssProt", server_prot, 1)
-
         clear_cache()
-        # -----------------------------------------------------------------------------------------------------------
-        # 更新脚本控制台中的控件-----------------------------------------------------------------------------------------
-        GlobalVariableOfData.update_widget_for_props_dict = {
-            "danmu_props": {
-                widget.TextBox.danmuWssProt.Name,
-            }
-        }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
-        return False
+        if _refresh:
+            ButtonFunction._refresh_ui({"danmu_props": {widget.TextBox.danmuWssProt.Name}})
+        return True
 
     @staticmethod
-    def button_function_add_danmu_roomid(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        room: str = obs.obs_data_get_string(GlobalVariableOfData.script_settings, widget.ComboBox.danmuRoom.Name)
-        if str(room) in list(widget.ComboBox.danmuRoom.Dictionary.keys()):
-            room = list(widget.ComboBox.danmuRoom.Dictionary.values())[
-                list(widget.ComboBox.danmuRoom.Dictionary.keys()).index(str(room))]
+    def button_function_add_danmu_roomid(*args, _refresh: bool = True):
+        room: str = obs.obs_data_get_string(GlobalVariableOfData.script_settings, widget.ComboBox.danmuRoom.Name).strip()
+        if room in widget.ComboBox.danmuRoom.Dictionary:
+            room = str(widget.ComboBox.danmuRoom.Dictionary[room])
+        if not room or not room.isdigit():
+            log_save(obs.LOG_WARNING, f"无效的直播间房间号: {room}")
+            return False
         log_save(obs.LOG_INFO, f"添加直播间：{room}")
         room_base_info = get_b_a_g().get_room_base_info(int(room))
         log_save(obs.LOG_INFO, f"获取直播间基本信息: {room_base_info}")
-        if room_base_info["success"]:
-            get_c_d_m().add_data(get_b_u_c_m().get_default_user_id(), "danmuRoomid",
-                                 str(room_base_info["data"]["room_id"]), 99)
-            log_save(obs.LOG_INFO, f"添加直播间：{room}成功")
+        if room_base_info.get("success") and room_base_info.get("data"):
+            real_room_id = str(room_base_info["data"]["room_id"])
+            get_c_d_m().add_data(get_b_u_c_m().get_default_user_id(), "danmuRoomid", real_room_id, 99)
+            widget.ComboBox.danmuRoom.Value = real_room_id
+            log_save(obs.LOG_INFO, f"添加直播间：{real_room_id}成功")
         else:
             return False
 
         clear_cache()
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = {
-            "danmu_props": {
-                "danmu_room_comboBox",
-                "danmu_send_group",
-            },
-            "danmu_send_props": {
-                "danmu_emoticons_comboBox",
-                "merge_emoticons_button",
-                "danmu_send_text_textBox",
-                "danmu_send_button",
-            },
-        }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        if _refresh:
+            ButtonFunction._refresh_ui({
+                "danmu_props": {
+                    "danmu_room_comboBox",
+                    "danmu_send_group",
+                },
+                "danmu_send_props": {
+                    "danmu_emoticons_comboBox",
+                    "merge_emoticons_button",
+                    "danmu_send_text_textBox",
+                    "danmu_send_button",
+                },
+            })
         return True
 
     @staticmethod
     def button_function_del_danmu_roomid(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        room: str = obs.obs_data_get_string(GlobalVariableOfData.script_settings, widget.ComboBox.danmuRoom.Name)
-        if str(room) in list(widget.ComboBox.danmuRoom.Dictionary.keys()):
-            room = list(widget.ComboBox.danmuRoom.Dictionary.values())[
-                list(widget.ComboBox.danmuRoom.Dictionary.keys()).index(str(room))]
+        room: str = obs.obs_data_get_string(GlobalVariableOfData.script_settings, widget.ComboBox.danmuRoom.Name).strip()
+        if room in widget.ComboBox.danmuRoom.Dictionary:
+            room = str(widget.ComboBox.danmuRoom.Dictionary[room])
         log_save(obs.LOG_INFO, f"删除直播间：{room}")
         log_save(obs.LOG_INFO,
                  str(get_c_d_m().remove_data(get_b_u_c_m().get_default_user_id(), "danmuRoomid", str(room))))
 
         clear_cache()
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = {
+        ButtonFunction._refresh_ui({
             "danmu_props": {
                 "danmu_room_comboBox",
                 "danmu_send_group",
@@ -13489,156 +12953,169 @@ class ButtonFunction:
                 "danmu_send_text_textBox",
                 "danmu_send_button",
             },
-        }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        })
         return True
 
     @staticmethod
     def button_function_start_danmu_forwarding_service(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
+        if GlobalVariableOfData.danmu_run_status:
+            log_save(obs.LOG_INFO, "无法开启弹幕服务，弹幕服务正在运行")
+            return False
 
-        # -----------------------------------------------------------------------------------------------------------
-        # 启动弹幕服务-------------------------------------------------------------------------------------------------
-        async def show_danmu():
-            url2pillow_image_headers = {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                              '(KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3',
-                'cookie': Tools.dict_to_cookie_string(get_b_u_c_m().get_user_cookies()['data'])
+        danmu_room_val = str(widget.ComboBox.danmuRoom.Value or "").strip()
+        if not danmu_room_val.isdigit():
+            log_save(obs.LOG_ERROR, f"无法开启弹幕服务，无效的直播间ID: {danmu_room_val}")
+            return False
+        target_room_id = int(danmu_room_val)
+
+        wss_port_str = str(widget.TextBox.danmuWssProt.Text or "8765").strip()
+        if not wss_port_str.isdigit() or not (1 <= int(wss_port_str) <= 65535):
+            log_save(obs.LOG_ERROR, f"无法开启弹幕服务，无效的端口: {wss_port_str}")
+            return False
+        wss_port = int(wss_port_str)
+
+        b_l_d_m = get_b_l_d_m()
+        user_headers = _build_user_headers()
+        if not b_l_d_m or not user_headers:
+            log_save(obs.LOG_ERROR, "无法开启弹幕服务，请先登录账号")
+            return False
+
+        coin_color_table = {
+            0: {
+                'color_name': '蓝色',
+                'css_color': '#0000FF',
+                'primary_color': 'rgba(0, 123, 255, 1)',
+                'secondary_color': 'rgba(0, 86, 179, 1)'
+            },
+            30: {
+                'color_name': '浅蓝色',
+                'css_color': '#87CEEB',
+                'primary_color': 'rgba(135, 206, 235, 1)',
+                'secondary_color': 'rgba(102, 178, 214, 1)'
+            },
+            50: {
+                'color_name': '绿色',
+                'css_color': '#008000',
+                'primary_color': 'rgba(76, 175, 80, 1)',
+                'secondary_color': 'rgba(56, 142, 60, 1)'
+            },
+            100: {
+                'color_name': '黄色',
+                'css_color': '#FFFF00',
+                'primary_color': 'rgba(255, 235, 59, 1)',
+                'secondary_color': 'rgba(253, 216, 53, 1)'
+            },
+            500: {
+                'color_name': '橘色',
+                'css_color': '#FFA500',
+                'primary_color': 'rgba(255, 152, 0, 1)',
+                'secondary_color': 'rgba(245, 124, 0, 1)'
+            },
+            1000: {
+                'color_name': '洋红色',
+                'css_color': '#FF00FF',
+                'primary_color': 'rgba(233, 30, 99, 1)',
+                'secondary_color': 'rgba(194, 24, 91, 1)'
+            },
+            2000: {
+                'color_name': '红色',
+                'css_color': '#FF0000',
+                'primary_color': 'rgba(244, 67, 54, 1)',
+                'secondary_color': 'rgba(229, 57, 53, 1)'
             }
+        }
+        coin_thresholds = sorted(coin_color_table.keys())
+        guard_title_map = {'1': '总督', '2': '提督', '3': '舰长'}
+        red_pocket_icon_url = "https://s1.hdslb.com/bfs/live/2b3de8fa9eddebfab4d62b3a953a90da2a4ab81c.png@100w_100h.webp"
+
+        # 启动弹幕服务
+        async def show_danmu():
+            GlobalVariableOfData._danmu_loop = asyncio.get_running_loop()
+            data_dir = Path(GlobalVariableOfData.scriptsDataDirpath)
+            cached_paths: Set[str] = set()
+            cached_sizes: Dict[str, tuple] = {}
+            own_big_expressions = get_common_danmu_own_big_expression()
+
+            # 仅在启动时获取一次主播 UID 和舰长列表，避免每条弹幕重复发 HTTP 请求阻塞事件循环
+            room_info_res = get_b_a_g().get_room_base_info(target_room_id)
+            room_owner_uid = (room_info_res.get("data") or {}).get("uid") if room_info_res and room_info_res.get("success") else None
 
             def get_color_by_amount(amount):
-                """
-                根据金额获取对应的颜色信息
-
-                参数:
-                    amount: 金额数值
-
-                返回:
-                    字典格式的颜色信息，包含color_name、css_color、primary_color和secondary_color
-                """
-                coin_color = {
-                    0: {
-                        'color_name': '蓝色',
-                        'css_color': '#0000FF',
-                        'primary_color': 'rgba(0, 123, 255, 1)',  # 较亮的蓝色
-                        'secondary_color': 'rgba(0, 86, 179, 1)'  # 较暗的蓝色
-                    },
-                    30: {
-                        'color_name': '浅蓝色',
-                        'css_color': '#87CEEB',
-                        'primary_color': 'rgba(135, 206, 235, 1)',  # 较亮的浅蓝色
-                        'secondary_color': 'rgba(102, 178, 214, 1)'  # 较暗的浅蓝色
-                    },
-                    50: {
-                        'color_name': '绿色',
-                        'css_color': '#008000',
-                        'primary_color': 'rgba(76, 175, 80, 1)',  # 较亮的绿色
-                        'secondary_color': 'rgba(56, 142, 60, 1)'  # 较暗的绿色
-                    },
-                    100: {
-                        'color_name': '黄色',
-                        'css_color': '#FFFF00',
-                        'primary_color': 'rgba(255, 235, 59, 1)',  # 较亮的黄色
-                        'secondary_color': 'rgba(253, 216, 53, 1)'  # 较暗的黄色
-                    },
-                    500: {
-                        'color_name': '橘色',
-                        'css_color': '#FFA500',
-                        'primary_color': 'rgba(255, 152, 0, 1)',  # 较亮的橘色
-                        'secondary_color': 'rgba(245, 124, 0, 1)'  # 较暗的橘色
-                    },
-                    1000: {
-                        'color_name': '洋红色',
-                        'css_color': '#FF00FF',
-                        'primary_color': 'rgba(233, 30, 99, 1)',  # 较亮的洋红色
-                        'secondary_color': 'rgba(194, 24, 91, 1)'  # 较暗的洋红色
-                    },
-                    2000: {
-                        'color_name': '红色',
-                        'css_color': '#FF0000',
-                        'primary_color': 'rgba(244, 67, 54, 1)',  # 较亮的红色
-                        'secondary_color': 'rgba(229, 57, 53, 1)'  # 较暗的红色
-                    }
-                }
-                thresholds = sorted(coin_color.keys())
                 matching_threshold = 0
-
-                for threshold in thresholds:
+                for threshold in coin_thresholds:
                     if amount >= threshold:
                         matching_threshold = threshold
                     else:
                         break
+                return coin_color_table[matching_threshold], matching_threshold
 
-                return coin_color[matching_threshold], matching_threshold
+            def ensure_local_image(url: str, rel_path: str, need_size: bool = False):
+                """下载并缓存本地图片，避免重复磁盘 IO 与未关闭的 Image 句柄泄漏"""
+                if not url:
+                    return None
+                local_path = data_dir / rel_path.lstrip('./')
+                if rel_path not in cached_paths:
+                    if not local_path.exists():
+                        local_path.parent.mkdir(parents=True, exist_ok=True)
+                        result = Tools.url2pillow_image(url, user_headers, GlobalVariableOfData.sslVerification)
+                        pillow_img = result.get("PilImg") if result else None
+                        if pillow_img is not None:
+                            try:
+                                pillow_img.save(local_path)
+                                cached_sizes[rel_path] = pillow_img.size
+                                cached_paths.add(rel_path)
+                            except Exception as e:
+                                log_save(obs.LOG_WARNING, f"保存缓存图片失败 ({rel_path}): {e}")
+                                return None
+                        else:
+                            log_save(obs.LOG_DEBUG, f"无法获取图片 ({url}): {result.get('Message', '') if result else ''}")
+                            return None
+                    else:
+                        cached_paths.add(rel_path)
+                if need_size:
+                    if rel_path not in cached_sizes:
+                        try:
+                            with Image.open(local_path) as img:
+                                cached_sizes[rel_path] = img.size
+                        except Exception:
+                            cached_sizes[rel_path] = (40, 40)
+                    return cached_sizes[rel_path]
+                return None
+
+            def cache_face(face_url: str) -> tuple:
+                if not face_url:
+                    size = widget.DigitalDisplay.danmuFacePictureSize.Value
+                    return 'https://static.hdslb.com/images/member/noface.gif', size, size
+                filename = face_url.rsplit('/', 1)[-1].split('?')[0]
+                rel_path = f'./img/face/{filename}'
+                ensure_local_image(face_url, rel_path, need_size=False)
+                size = widget.DigitalDisplay.danmuFacePictureSize.Value
+                return rel_path, size, size
+
+            def cache_fleet_badge(fleet_title: str, badge_url: str) -> str:
+                if not fleet_title or not badge_url:
+                    return ''
+                rel_path = f'./img/fleet/{fleet_title}.png'
+                ensure_local_image(badge_url, rel_path, need_size=False)
+                return rel_path if rel_path in cached_paths else badge_url
 
             def reply_with_a_callback_after_verification(auth_response: bytes):
-                """
-
-                Args:
-                    auth_response:
-                        16 字节 认证回复
-
-                            [0:4]包总长度
-                                (头部大小 + 正文大小)
-                            [4:6]头部长度
-                                (一般为 0x0010, 即 16 字节)
-                            [6:8]协议版本
-                                - 0: 普通包 (正文不使用压缩)
-                                - 1: 心跳及认证包 (正文不使用压缩)
-                                - 2: 普通包 (正文使用 zlib 压缩)
-                                - 3: 普通包 (使用 brotli 压缩的多个带文件头的普通包)
-                            [8:12]操作码
-                                - 2	心跳包
-                                - 3	心跳包回复 (人气值)
-                                - 5	普通包 (命令)
-                                - 7	认证包
-                                - 8	认证包回复
-                            [12:16]序列号
-
-                            [16:]正文内容
-                Returns:
-
-                """
-                log_save(obs.LOG_INFO, f"认证成功，连接已建立")
-                # 解析头部 (16 字节)
-                package_len = struct.unpack('>I', auth_response[0:4])[0]  # 包总长度
-                head_length = struct.unpack('>H', auth_response[4:6])[0]  # 头部长度
-                prot_ver = struct.unpack('>H', auth_response[6:8])[0]  # 协议版本
-                opt_code = struct.unpack('>I', auth_response[8:12])[0]  # 操作码
-                sequence = struct.unpack('>I', auth_response[12:16])[0]  # 序列号
-
-                # 解析正文
-                content_bytes: bytes = auth_response[16:package_len]  # 正文
-                content_str = content_bytes.decode('utf-8')
-
+                log_save(obs.LOG_INFO, "认证成功，连接已建立")
+                if len(auth_response) < 16:
+                    return
+                package_len = struct.unpack('>I', auth_response[0:4])[0]
+                head_length = struct.unpack('>H', auth_response[4:6])[0]
+                prot_ver = struct.unpack('>H', auth_response[6:8])[0]
+                opt_code = struct.unpack('>I', auth_response[8:12])[0]
+                sequence = struct.unpack('>I', auth_response[12:16])[0]
+                content_str = auth_response[head_length:package_len].decode('utf-8', errors='ignore')
                 log_save(obs.LOG_INFO,
-                         f"包总长度: {package_len} 字节\t头部长度: {head_length} 字节\t协议版本: {prot_ver}\t操作码: {opt_code} (8 = 认证回复)\t序列号: {sequence}\t正文内容: {content_str}\t")
+                         f"包总长度: {package_len} 字节\t头部长度: {head_length} 字节\t协议版本: {prot_ver}\t操作码: {opt_code} (8 = 认证回复)\t序列号: {sequence}\t正文内容: {content_str}")
 
             def send_heartbeat():
-                log_save(obs.LOG_INFO, "发送心跳")
-                if GlobalVariableOfData.danmu_running:
-                    return
-                log_save(obs.LOG_INFO, "关闭弹幕转发和弹幕")
-                # 创建日志目录路径对象
-                log_dir = Path(GlobalVariableOfData.danmuLogDir)
-                # 生成新的日志文件名
-                new_log_filename = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
-                new_log_path = log_dir / new_log_filename
-                # 写入新的日志文件
-                with open(new_log_path, "w", encoding="utf-8") as f:
-                    f.write(str(GlobalVariableOfData.danmuLog))
-                ws_server.stop_server()
-                cdm.stop()
-                GlobalVariableOfData.danmu_run_status = False
+                if not GlobalVariableOfData.danmu_running:
+                    ws_server.stop_server()
+                    cdm.stop()
 
             def when_danmu_start(num_r):
                 log_save(obs.LOG_INFO, f"启动 {num_r} 个弹幕连接...")
@@ -13649,25 +13126,15 @@ class ButtonFunction:
                 GlobalVariableOfData.danmu_run_status = 2
 
             def danmu_processing(content: dict):
-                """
+                GlobalVariableOfData._danmu_log_lines.append(json.dumps(content, ensure_ascii=False))
+                if len(GlobalVariableOfData._danmu_log_lines) > 50000:
+                    del GlobalVariableOfData._danmu_log_lines[:10000]
 
-                Args:
-                    content: 直播间消息
-
-                Returns:
-
-                """
-                GlobalVariableOfData.danmuLog += f"{json.dumps(content, ensure_ascii=False)}\n"
-
-                def LIVE():
-                    # 直播开始 (LIVE)
-                    contentdata = content
-                    roomid = contentdata['roomid']
-                    if 'live_time' in contentdata:
-                        live_time = contentdata['live_time']
-                        live_platform = contentdata['live_platform']
-
-                        # 转发到 WebSocket
+                def handle_live():
+                    roomid = content['roomid']
+                    if 'live_time' in content:
+                        live_time = content['live_time']
+                        live_platform = content['live_platform']
                         asyncio.create_task(ws_server.send_danmu_message({
                             "type": "live_start",
                             "messageData": f'🔴直播开始：房间{roomid} 平台[{live_platform}]',
@@ -13677,226 +13144,125 @@ class ButtonFunction:
                             "timestamp": live_time
                         }))
 
-                def DANMU_MSG():
-                    user_name = ''  # 昵称
-                    """发送者昵称"""
-                    user_face_picture = ''  # 头像
-                    """头像"""
-                    face_picture_x = '40'  # 头像宽度
-                    """头像宽度"""
-                    face_picture_y = '40'  # 头像高度
-                    """头像高度"""
-                    user_id = ''  # id
-                    """发送者id"""
-                    identity_title = ''  # 身份头衔：管理员 moderator，船员 member，主播 owner，普通为空
-                    """身份头衔"""
-                    privilege_level = '0'  # 特权级别 1,2,3,0
-                    """特权级别"""
-                    fleet_title = ''  # 舰队称号
-                    """舰队称号"""
-                    fan_medal_name = ''
-                    """粉丝勋章名称"""
-                    fan_medal_level = '0'
-                    """粉丝勋章等级"""
-                    fan_medal_color_start = ''
-                    """粉丝勋章开始颜色"""
-                    fan_medal_color_end = ''
-                    """粉丝勋章结束颜色"""
-                    fan_medal_color_border = ''
-                    """粉丝勋章边框颜色"""
-                    fan_medal_color_text = ''
-                    """粉丝勋章文本色"""
-                    fan_medal_color_level = ''
-                    """粉丝勋章等级颜色"""
-                    fleet_badge = ''  # 舰队徽章
-                    """舰队徽章"""
-                    message_data = []  # 消息数据
-                    """消息数据"""
-                    timestamp = '0'  # 发送时间
-                    """发送时间"""
-                    is_admin = False  # 是否管理员
-                    """是否管理员"""
-                    is_fan_group = False  # 是否有粉丝勋章
-                    """是否有粉丝勋章"""
-
-                    # 弹幕 (DANMU_MSG)
+                def handle_danmu_msg():
                     content_info = content['info']
+                    user_obj = content_info[0][15]["user"]
+                    user_name = user_obj['base']["name"]
+                    user_face_picture, face_picture_x, face_picture_y = cache_face(user_obj["base"].get("face", ""))
+                    user_id = user_obj["uid"]
 
-                    user_name = content_info[0][15]["user"]['base']["name"]
-
-                    user_face_picture = f'./img/face/{re.split("/", content_info[0][15]["user"]["base"]["face"])[-1]}'
-                    if not os.path.exists(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')):
-                        pathlib.Path(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')).parent.mkdir(
-                            parents=True, exist_ok=True)
-                        # 先检查返回值
-                        result = Tools.url2pillow_image(content_info[0][15]["user"]["base"]["face"],
-                                                        url2pillow_image_headers)
-                        if result and "PilImg" in result and result["PilImg"] is not None:
-                            pillow_img = result["PilImg"]
-                            pillow_img.save(
-                                GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', ''))
-                            face_picture_x, face_picture_y = pillow_img.size
-                    else:
-                        pillow_img = Image.open(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', ''))
-                        face_picture_x, face_picture_y = pillow_img.size
-                    face_picture_x, face_picture_y = (widget.DigitalDisplay.danmuFacePictureSize.Value,
-                                                      widget.DigitalDisplay.danmuFacePictureSize.Value)
-
-                    user_id = content_info[0][15]["user"]["uid"]
-
+                    identity_title = ''
+                    privilege_level = '0'
+                    fleet_title = ''
+                    fleet_badge = ''
                     if user_id in guard_dict:
-                        identity_title = "member"  # 舰长
+                        identity_title = "member"
                         privilege_level = guard_dict[user_id]
-                        fleet_title = {'1': '总督', '2': '提督', '3': '舰长'}[
-                            str(privilege_level)]  # if is_medal_other_display:
+                        fleet_title = guard_title_map.get(str(privilege_level), '')
                         fleet_badge = f'https://blc.huixinghao.cn/static/img/icons/guard-level-{privilege_level}.png'
-                    if user_id == get_b_a_g().get_room_base_info(int(widget.ComboBox.danmuRoom.Value))["data"]["uid"]:
-                        identity_title = "owner"  # 房主
-                    elif content_info[2][2]:
-                        if widget.CheckBox.tagAdministratorDisplay.Bool:
-                            identity_title = "moderator"  # 管理员
+                    if room_owner_uid is not None and user_id == room_owner_uid:
+                        identity_title = "owner"
+                    elif content_info[2][2] and widget.CheckBox.tagAdministratorDisplay.Bool:
+                        identity_title = "moderator"
 
-                    medal = content_info[0][15]["user"]['medal']
-                    """勋章基础信息"""
+                    fan_medal_name = ''
+                    fan_medal_level = '0'
+                    fan_medal_color_start = ''
+                    fan_medal_color_end = ''
+                    fan_medal_color_border = ''
+                    fan_medal_color_text = ''
+                    fan_medal_color_level = ''
+                    medal = user_obj.get('medal')
                     if medal:
-                        # 检查点亮条件
                         light_ok = widget.CheckBox.medalUnLightDisplay.Bool or medal.get("is_light", False)
-                        # 检查归属条件
-                        owner_ok = widget.CheckBox.medalOtherDisplay.Bool or medal.get("ruid") == \
-                                   get_b_a_g().get_room_base_info(int(widget.ComboBox.danmuRoom.Value))["data"]["uid"]
-                        # 同时满足两个条件才显示
+                        owner_ok = widget.CheckBox.medalOtherDisplay.Bool or (
+                            room_owner_uid is not None and medal.get("ruid") == room_owner_uid
+                        )
                         if light_ok and owner_ok:
                             fan_medal_name = medal["name"]
-                            """粉丝勋章名称"""
                             fan_medal_level = medal["level"]
-                            """粉丝勋章等级"""
                             fan_medal_color_start = medal["v2_medal_color_start"]
-                            """粉丝勋章开始颜色"""
                             fan_medal_color_end = medal["v2_medal_color_end"]
-                            """粉丝勋章结束颜色"""
                             fan_medal_color_border = medal["v2_medal_color_border"]
-                            """粉丝勋章边框颜色"""
                             fan_medal_color_text = medal["v2_medal_color_text"]
-                            """粉丝勋章文本色"""
                             fan_medal_color_level = medal["v2_medal_color_level"]
-                            """粉丝勋章等级颜色"""
-                            if fleet_title:
-                                fleet_badge_path = f"./img/fleet/{fleet_title}.png"
-                                if not os.path.exists(pathlib.Path(
-                                        GlobalVariableOfData.scriptsDataDirpath / fleet_badge_path.replace('./', ''))):
-                                    pathlib.Path(
-                                        GlobalVariableOfData.scriptsDataDirpath / fleet_badge_path.replace('./',
-                                                                                                           '')).parent.mkdir(
-                                        parents=True, exist_ok=True)
-                                    pillow_img = Tools.url2pillow_image(medal['guard_icon'], url2pillow_image_headers)[
-                                        "PilImg"]
-                                    pillow_img.save(pathlib.Path(
-                                        GlobalVariableOfData.scriptsDataDirpath / fleet_badge_path.replace('./', '')))
-                                fleet_badge = fleet_badge_path
-                                """舰长勋章图标url"""
+                            if fleet_title and medal.get('guard_icon'):
+                                fleet_badge = cache_fleet_badge(fleet_title, medal['guard_icon'])
 
+                    message_data = []
                     danmu_extra = json.loads(content_info[0][15]['extra'])
-                    """弹幕额外信息"""
-                    if danmu_extra['reply_uname']:
+                    reply_uname = danmu_extra.get('reply_uname')
+                    if reply_uname:
                         message_data.append({
                             'type': 'text',
-                            'color': danmu_extra['reply_uname_color'],
-                            'text': f"@{danmu_extra['reply_uname']}  "
+                            'color': danmu_extra.get('reply_uname_color', ''),
+                            'text': f"@{reply_uname}  "
                         })
+
                     image_information = content_info[0][13]
-                    """表情信息，没有时为‘{}’"""
-                    if image_information != "{}":  # 大表情
-                        image_information_path = f"./img/image_information/{image_information['emoticon_unique']}.png"
-                        if not os.path.exists(pathlib.Path(
-                                GlobalVariableOfData.scriptsDataDirpath / image_information_path.replace('./', ''))):
-                            pathlib.Path(GlobalVariableOfData.scriptsDataDirpath / image_information_path.replace('./',
-                                                                                                                  '')).parent.mkdir(
-                                parents=True, exist_ok=True)
-                            pillow_img = Tools.url2pillow_image(image_information["url"], url2pillow_image_headers)[
-                                "PilImg"]
-                            pillow_img.save(pathlib.Path(
-                                GlobalVariableOfData.scriptsDataDirpath / image_information_path.replace('./', '')))
-                        else:
-                            pillow_img = Image.open(pathlib.Path(
-                                GlobalVariableOfData.scriptsDataDirpath / image_information_path.replace('./', '')))
-                        image_information_path_width, image_information_path_height = pillow_img.size
+                    if image_information != "{}" and isinstance(image_information, dict):
+                        img_rel = f"./img/image_information/{image_information['emoticon_unique']}.png"
+                        img_w, img_h = ensure_local_image(image_information.get("url", ""), img_rel, need_size=True) or (80, 80)
                         message_data.append({
                             'type': 'image',
-                            'alt': danmu_extra['content'],
-                            'width': f'{image_information_path_width}px',
-                            'height': f'{image_information_path_height}px',
-                            'src': image_information_path
+                            'alt': danmu_extra.get('content', ''),
+                            'width': f'{img_w}px',
+                            'height': f'{img_h}px',
+                            'src': img_rel
                         })
                     else:
                         damu_text = content_info[1]
-                        """弹幕文本"""
-                        pattern = r'(\[.*?\])'
-                        emoji_name_text_separation_list = re.split(pattern, damu_text)
-                        """分离的带‘[]’的表情名称和普通文本"""
-                        pattern = r'(' + '|'.join([re.escape(sep) for sep in
-                                                   list(get_common_danmu_own_big_expression().keys()) + list(
-                                                       danmu_extra['emots'] if danmu_extra['emots'] else [])]) + ')'
-                        emoji_text_own_separation_list = re.split(pattern, damu_text)
-                        for damu_split in emoji_text_own_separation_list:
-                            if not damu_split:
+                        emots_map = danmu_extra.get('emots') or {}
+                        tokens = sorted(
+                            set(own_big_expressions.keys()) | set(emots_map.keys()),
+                            key=len,
+                            reverse=True
+                        )
+                        if tokens:
+                            pattern = '(' + '|'.join(re.escape(tok) for tok in tokens) + ')'
+                            segments = re.split(pattern, damu_text)
+                        else:
+                            segments = [damu_text]
+
+                        for seg in segments:
+                            if not seg:
                                 continue
-                            # emoji
-                            if danmu_extra['emots']:
-                                if damu_split in danmu_extra['emots']:
-                                    file_path = f"./img/emoji/{danmu_extra['emots'][damu_split]['emoticon_unique']}.png"
-                                    if not os.path.exists(pathlib.Path(
-                                            GlobalVariableOfData.scriptsDataDirpath / file_path.replace('./', ''))):
-                                        pathlib.Path(GlobalVariableOfData.scriptsDataDirpath / file_path.replace('./',
-                                                                                                                 '')).parent.mkdir(
-                                            parents=True, exist_ok=True)
-                                        pillow_img = \
-                                            Tools.url2pillow_image(danmu_extra['emots'][damu_split]['url'],
-                                                                   url2pillow_image_headers)[
-                                                "PilImg"]
-                                        pillow_img.save(pathlib.Path(
-                                            GlobalVariableOfData.scriptsDataDirpath / file_path.replace('./', '')))
-                                    message_data.append({
-                                        'type': 'emoji',
-                                        'alt': damu_split,
-                                        'src': file_path
-                                    })
-                                    continue
-                            # 自定表情
-                            if get_common_danmu_own_big_expression():
-                                if damu_split in get_common_danmu_own_big_expression():
-                                    own_big_expression_path = Path(get_common_danmu_own_big_expression()[damu_split])
-                                    _own_big_expression_path = str(own_big_expression_path).replace('\\', '/')
-                                    img_path_in_web = f"./img/own/{re.split('/', _own_big_expression_path)[-1]}"
-                                    Path(GlobalVariableOfData.scriptsDataDirpath / img_path_in_web.replace('./',
-                                                                                                           '')).parent.mkdir(
-                                        parents=True, exist_ok=True)
-                                    img_c = Image.open(own_big_expression_path)
-                                    width, height = img_c.size
-                                    message_data.append({
-                                        'type': 'image',
-                                        'alt': damu_split,
-                                        'height': f'{height}px',
-                                        'width': f'{width}px',
-                                        'src': img_path_in_web
-                                    })
-                                    continue
-                            # 普通文本
-                            message_data.append({
-                                'type': 'text',
-                                'text': damu_split
-                            })
+                            if seg in emots_map:
+                                emot_info = emots_map[seg]
+                                file_path = f"./img/emoji/{emot_info['emoticon_unique']}.png"
+                                ensure_local_image(emot_info.get('url', ''), file_path, need_size=False)
+                                message_data.append({
+                                    'type': 'emoji',
+                                    'alt': seg,
+                                    'src': file_path
+                                })
+                            elif seg in own_big_expressions:
+                                own_path = Path(own_big_expressions[seg])
+                                img_path_in_web = f"./img/own/{own_path.name}"
+                                if img_path_in_web not in cached_sizes:
+                                    try:
+                                        with Image.open(own_path) as img_c:
+                                            cached_sizes[img_path_in_web] = img_c.size
+                                    except Exception:
+                                        cached_sizes[img_path_in_web] = (80, 80)
+                                width, height = cached_sizes[img_path_in_web]
+                                message_data.append({
+                                    'type': 'image',
+                                    'alt': seg,
+                                    'height': f'{height}px',
+                                    'width': f'{width}px',
+                                    'src': img_path_in_web
+                                })
+                            else:
+                                message_data.append({
+                                    'type': 'text',
+                                    'text': seg
+                                })
 
                     timestamp = content_info[9]['ts']
-
                     is_admin = content_info[2][2]
+                    is_fan_group = bool(fan_medal_name and widget.CheckBox.medalDisplay.Bool)
 
-                    if fan_medal_name and widget.CheckBox.medalDisplay.Bool:
-                        is_fan_group = True
-
-                    # 转发到 WebSocket
                     asyncio.create_task(ws_server.send_danmu_message({
                         "type": "danmu",
                         "uName": user_name,
@@ -13924,84 +13290,27 @@ class ButtonFunction:
                         "isFanGroup": is_fan_group,
                         "lineBreakDisplay": widget.CheckBox.lineBreakDisplay.Bool,
                         "isTimestampDisplay": widget.CheckBox.timestampDisplay.Bool,
-
                         "user": user_name,
                         "medal": f'【{fan_medal_name}|{fan_medal_level}】' if fan_medal_name else None,
                         "wealth": f'[{content_info[16][0]}]' if content_info[16][0] else None,
                         "content": content_info[1],
-                        "reply_to": f"{'@' if danmu_extra['reply_uname'] else None}{(danmu_extra['reply_uname'] if danmu_extra['reply_uname'] else None)}",
+                        "reply_to": f"@{reply_uname}" if reply_uname else None,
                     }))
 
-                def SUPER_CHAT_MESSAGE():
-                    u_name = ""
-                    u_id = ""
-                    user_face_picture = ""
-                    face_picture_x = ""
-                    face_picture_y = ""
-                    timestamp = ""
-                    price = ""
-                    price_level = ""
-                    message_primary_color = ""
-                    message_secondary_color = ""
-                    message_data = ""
-                    show_only_header = False
-
-                    u_name = content['data']['user_info']['uname']
-
-                    u_id = content['data']['uid']
-
-                    user_face_picture = f'./img/face/{re.split("/", content["data"]["uinfo"]["base"]["face"])[-1]}'
-                    if not os.path.exists(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')):
-                        pathlib.Path(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')).parent.mkdir(
-                            parents=True, exist_ok=True)
-                        # 先检查返回值
-                        result = Tools.url2pillow_image(content["data"]["uinfo"]["base"]["face"],
-                                                        url2pillow_image_headers)
-                        if result and "PilImg" in result and result["PilImg"] is not None:
-                            pillow_img = result["PilImg"]
-                            pillow_img.save(pathlib.Path(
-                                GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                            face_picture_x, face_picture_y = pillow_img.size
-                    else:
-                        pillow_img = Image.open(
-                            pathlib.Path(GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                        face_picture_x, face_picture_y = pillow_img.size
-                    face_picture_x, face_picture_y = (widget.DigitalDisplay.danmuFacePictureSize.Value,
-                                                      widget.DigitalDisplay.danmuFacePictureSize.Value)
-
-                    timestamp = content["send_time"]
-
-                    price = content["data"]["price"]
-
-                    message_bg_color, price_level = get_color_by_amount(int(price))
-
-                    message_primary_color = content['data']['background_color_start']
-
-                    message_secondary_color = content['data']['background_bottom_color']
-
-                    message_data = content['data']['message']
-
-                    show_only_header = False
-
+                def handle_super_chat(msg_type: str):
                     contentdata = content['data']
-                    # 用户信息
-                    uname = contentdata['user_info']['uname']
-                    uid = contentdata['uid']
-                    price = contentdata['price']
-                    message = contentdata['message']
-                    duration = contentdata['time']
+                    u_name = contentdata['user_info']['uname']
+                    u_id = contentdata['uid']
+                    face_url = (contentdata.get("uinfo") or {}).get("base", {}).get("face") or contentdata['user_info'].get('face', '')
+                    user_face_picture, face_picture_x, face_picture_y = cache_face(face_url)
+                    timestamp = content["send_time"]
+                    price = contentdata["price"]
+                    _, price_level = get_color_by_amount(int(price))
+                    medal_info = contentdata.get('medal_info') or {}
+                    mfo = f"【{medal_info['medal_name']}|{medal_info['medal_level']}】" if medal_info.get('medal_name') else ""
 
-                    # 粉丝牌信息
-                    medal_info = contentdata['medal_info']
-                    mfo = ""
-                    if medal_info['medal_name']:
-                        mfo = f"【{medal_info['medal_name']}|{medal_info['medal_level']}】"
-
-                    # 转发到 WebSocket
                     asyncio.create_task(ws_server.send_danmu_message({
-                        "type": "super_chat",
+                        "type": msg_type,
                         "uName": u_name,
                         "uId": u_id,
                         "facePicture": user_face_picture,
@@ -14010,200 +13319,50 @@ class ButtonFunction:
                         "timestamp": timestamp,
                         "price": price,
                         "priceLevel": price_level,
-                        "messagePrimaryColor": message_primary_color,
-                        "messageSecondaryColor": message_secondary_color,
-                        "messageData": message_data,
-                        "showOnlyHeader": show_only_header,
-
-                        "user": uname,
-                        "uid": uid,
+                        "messagePrimaryColor": contentdata['background_color_start'],
+                        "messageSecondaryColor": contentdata['background_bottom_color'],
+                        "messageData": contentdata['message'],
+                        "showOnlyHeader": False,
+                        "user": u_name,
+                        "uid": u_id,
                         "medal": mfo,
-                        "message": message,
-                        "duration": duration,
+                        "message": contentdata['message'],
+                        "duration": contentdata['time'],
                     }))
 
-                def SUPER_CHAT_MESSAGE_JPN():
-                    u_name = ""
-                    u_id = ""
-                    user_face_picture = ""
-                    face_picture_x = ""
-                    face_picture_y = ""
-                    timestamp = ""
-                    price = ""
-                    price_level = ""
-                    message_primary_color = ""
-                    message_secondary_color = ""
-                    message_data = ""
-                    show_only_header = False
-
-                    u_name = content['data']['user_info']['uname']
-
-                    u_id = content['data']['uid']
-
-                    user_face_picture = f'./img/face/{re.split("/", content["data"]["uinfo"]["base"]["face"])[-1]}'
-                    if not os.path.exists(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')):
-                        pathlib.Path(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')).parent.mkdir(
-                            parents=True, exist_ok=True)
-                        # 先检查返回值
-                        result = Tools.url2pillow_image(content["data"]["uinfo"]["base"]["face"],
-                                                        url2pillow_image_headers)
-                        if result and "PilImg" in result and result["PilImg"] is not None:
-                            pillow_img = result["PilImg"]
-                            pillow_img.save(pathlib.Path(
-                                GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                            face_picture_x, face_picture_y = pillow_img.size
-                    else:
-                        pillow_img = Image.open(
-                            pathlib.Path(GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                        face_picture_x, face_picture_y = pillow_img.size
-                    face_picture_x, face_picture_y = (widget.DigitalDisplay.danmuFacePictureSize.Value,
-                                                      widget.DigitalDisplay.danmuFacePictureSize.Value)
-
-                    timestamp = content["send_time"]
-
-                    price = content["data"]["price"]
-
-                    message_bg_color, price_level = get_color_by_amount(int(price))
-
-                    message_primary_color = content['data']['background_color_start']
-
-                    message_secondary_color = content['data']['background_bottom_color']
-
-                    message_data = content['data']['message']
-
-                    show_only_header = False
-
-                    contentdata = content['data']
-
-                    # 用户信息
-                    uname = contentdata['user_info']['uname']
-                    uid = contentdata['uid']
-                    price = contentdata['price']
-                    message = contentdata['message']
-                    duration = contentdata['time']
-
-                    # 粉丝牌信息
-                    medal_info = contentdata['medal_info']
-                    mfo = ""
-                    if medal_info['medal_name']:
-                        mfo = f"【{medal_info['medal_name']}|{medal_info['medal_level']}】"
-
-                    # 转发到 WebSocket
-                    asyncio.create_task(ws_server.send_danmu_message({
-                        "type": "super_chat_jpn",
-                        "uName": u_name,
-                        "uId": u_id,
-                        "facePicture": user_face_picture,
-                        "facePictureX": face_picture_x,
-                        "facePictureY": face_picture_y,
-                        "timestamp": timestamp,
-                        "price": price,
-                        "priceLevel": price_level,
-                        "messagePrimaryColor": message_primary_color,
-                        "messageSecondaryColor": message_secondary_color,
-                        "messageData": message_data,
-                        "showOnlyHeader": show_only_header,
-
-                        "user": uname,
-                        "uid": uid,
-                        "medal": mfo,
-                        "message": message,
-                        "duration": duration,
-                    }))
-
-                def SEND_GIFT():
-                    u_name = ""
-                    u_id = ""
-                    user_face_picture = ""
-                    face_picture_x = ""
-                    face_picture_y = ""
-                    timestamp = ""
-                    price = ""
-                    price_level = ""
-                    message_primary_color = ""
-                    message_secondary_color = ""
-                    message_data = ""
-                    show_only_header = False
-
-                    # 送礼 (SEND_GIFT)
+                def handle_send_gift():
                     contentdata = content['data']
                     u_name = contentdata['uname']
-
                     u_id = contentdata['uid']
-
-                    user_face_picture = f'./img/face/{re.split("/", contentdata["sender_uinfo"]["base"]["face"])[-1]}'
-                    if not os.path.exists(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')):
-                        pathlib.Path(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')).parent.mkdir(
-                            parents=True, exist_ok=True)
-                        # 先检查返回值
-                        result = Tools.url2pillow_image(contentdata["sender_uinfo"]["base"]["face"],
-                                                        url2pillow_image_headers)
-                        if result and "PilImg" in result and result["PilImg"] is not None:
-                            pillow_img = result["PilImg"]
-                            pillow_img.save(pathlib.Path(
-                                GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                            face_picture_x, face_picture_y = pillow_img.size
-                    else:
-                        pillow_img = Image.open(
-                            pathlib.Path(GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                        face_picture_x, face_picture_y = pillow_img.size
-                    face_picture_x, face_picture_y = (widget.DigitalDisplay.danmuFacePictureSize.Value,
-                                                      widget.DigitalDisplay.danmuFacePictureSize.Value)
-
+                    face_url = (contentdata.get("sender_uinfo") or {}).get("base", {}).get("face") or contentdata.get("face", "")
+                    user_face_picture, face_picture_x, face_picture_y = cache_face(face_url)
                     timestamp = contentdata["timestamp"]
-
                     price = contentdata['total_coin'] / 1000
-
                     message_bg_color, price_level = get_color_by_amount(int(price))
 
-                    message_primary_color = message_bg_color["primary_color"]
-
-                    message_secondary_color = message_bg_color["secondary_color"]
-
-                    message_data = ""
-                    if contentdata['batch_combo_send']:  # 盲盒
-                        message_data += contentdata['batch_combo_send']['action']  # 投喂
-                        if contentdata['batch_combo_send']['blind_gift']:
-                            contentdata_bcsb_g = contentdata['batch_combo_send']['blind_gift']
-                            message_data += f"\t【{contentdata_bcsb_g['original_gift_name']}】"  # 盲盒名称
-                            message_data += f"{contentdata_bcsb_g['gift_action']}"  # 爆出
-                            actual_amount = contentdata_bcsb_g['gift_tip_price'] * contentdata['num'] / 1000  # 实际金额
-                            consumption_amount = contentdata['total_coin'] / 1000  # 消费金额
-                            profit_and_loss = f"\t({round((actual_amount - consumption_amount), 3)}￥)"  # 盲盒盈亏
-                            message_data += f"《{contentdata['batch_combo_send']['gift_name']}》X {contentdata['num']}个\t{profit_and_loss}"
+                    batch_combo = contentdata.get('batch_combo_send')
+                    if batch_combo:
+                        action = batch_combo['action']
+                        blind = batch_combo.get('blind_gift')
+                        if blind:
+                            actual_amount = blind['gift_tip_price'] * contentdata['num'] / 1000
+                            consumption_amount = contentdata['total_coin'] / 1000
+                            profit_and_loss = f"\t({round(actual_amount - consumption_amount, 3)}￥)"
+                            message_data = f"{action}\t【{blind['original_gift_name']}】{blind['gift_action']}《{batch_combo['gift_name']}》X {contentdata['num']}个\t{profit_and_loss}"
+                            coin = f"{actual_amount}￥\t{(blind['gift_tip_price'] * contentdata['num'] - contentdata['total_coin']) / 1000}￥"
+                            tfo = f"{action}\t【{blind['original_gift_name']}】{blind['gift_action']}{contentdata['num']}个《{batch_combo['gift_name']}》\t{coin}"
                         else:
-                            message_data += f"《{contentdata['batch_combo_send']['gift_name']}》X {contentdata['num']}个"
-                    else:
-                        message_data += f"{contentdata['action']}《{contentdata['giftName']}》X {contentdata['num']}个"
-
-                    show_only_header = False
-
-                    # -=-=--=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=--=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
-                    ufo = contentdata['uname']
-                    mfo = ""
-                    if contentdata['medal_info']['medal_name']:
-                        medali = contentdata['medal_info']
-                        mfo = f"【{medali['medal_name']}|{medali['medal_level']}】"
-                    wfo = ''
-                    if contentdata['wealth_level'] != 0:
-                        wfo = f"[{contentdata['wealth_level']}]"
-                    tfo = ''
-                    if contentdata['batch_combo_send']:
-                        tfo += contentdata['batch_combo_send']['action']
-                        if contentdata['batch_combo_send']['blind_gift']:
-                            contentdata_bcsb_g = contentdata['batch_combo_send']['blind_gift']
-                            tfo += f"\t【{contentdata_bcsb_g['original_gift_name']}】{contentdata_bcsb_g['gift_action']}"
-                            coin = f"{contentdata_bcsb_g['gift_tip_price'] * contentdata['num'] / 1000}￥\t{(contentdata_bcsb_g['gift_tip_price'] * contentdata['num'] - contentdata['total_coin']) / 1000}￥"
-                        else:
+                            message_data = f"{action}《{batch_combo['gift_name']}》X {contentdata['num']}个"
                             coin = f"{contentdata['total_coin'] * contentdata['num'] / 1000}￥"
-
-                        tfo += f"{contentdata['num']}个《{contentdata['batch_combo_send']['gift_name']}》\t{coin}"
+                            tfo = f"{action}{contentdata['num']}个《{batch_combo['gift_name']}》\t{coin}"
                     else:
-                        tfo += f"{contentdata['action']}{contentdata['num']}个《{contentdata['giftName']}》"
+                        message_data = f"{contentdata['action']}《{contentdata['giftName']}》X {contentdata['num']}个"
+                        tfo = f"{contentdata['action']}{contentdata['num']}个《{contentdata['giftName']}》"
+
+                    medal_info = contentdata.get('medal_info') or {}
+                    mfo = f"【{medal_info['medal_name']}|{medal_info['medal_level']}】" if medal_info.get('medal_name') else ""
+                    wfo = f"[{contentdata['wealth_level']}]" if contentdata.get('wealth_level') else ''
+
                     asyncio.create_task(ws_server.send_danmu_message({
                         "type": "gift",
                         "uName": u_name,
@@ -14214,12 +13373,11 @@ class ButtonFunction:
                         "timestamp": timestamp,
                         "price": price,
                         "priceLevel": price_level,
-                        "messagePrimaryColor": message_primary_color,
-                        "messageSecondaryColor": message_secondary_color,
+                        "messagePrimaryColor": message_bg_color["primary_color"],
+                        "messageSecondaryColor": message_bg_color["secondary_color"],
                         "messageData": message_data,
-                        "showOnlyHeader": show_only_header,
-
-                        "user": ufo,
+                        "showOnlyHeader": False,
+                        "user": u_name,
                         "medal": mfo,
                         "wealth": wfo,
                         "gift_name": contentdata.get('giftName', ''),
@@ -14228,76 +13386,27 @@ class ButtonFunction:
                         "message": tfo
                     }))
 
-                def USER_TOAST_MSG_V2():
-                    u_name = ""
-                    u_id = ""
-                    user_face_picture = ""
-                    face_picture_x = ""
-                    face_picture_y = ""
-                    timestamp = ""
-                    message_data = ""
-                    privilege_level = ""
-                    fleet_title = ""
-                    fleet_badge = ""
-                    membership_header_color = ""
-                    identity_title = ""
-
+                def handle_user_toast_v2():
                     contentdata = content['data']
                     u_name = contentdata["sender_uinfo"]["base"]["name"]
                     u_id = contentdata["sender_uinfo"]["uid"]
-                    user_card = get_b_a_g().get_bilibili_user_card(u_id, True)["data"]
-                    user_face_picture = f'./img/face/{re.split("/", user_card["data"]["card"]["face"])[-1]}'
-                    if not os.path.exists(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')):
-                        pathlib.Path(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')).parent.mkdir(
-                            parents=True, exist_ok=True)
-                        # 先检查返回值
-                        result = Tools.url2pillow_image(user_card["data"]["card"]["face"], url2pillow_image_headers)
-                        if result and "PilImg" in result and result["PilImg"] is not None:
-                            pillow_img = result["PilImg"]
-                            pillow_img.save(pathlib.Path(
-                                GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                            face_picture_x, face_picture_y = pillow_img.size
-                    else:
-                        pillow_img = Image.open(
-                            pathlib.Path(GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                        face_picture_x, face_picture_y = pillow_img.size
-                    face_picture_x, face_picture_y = (widget.DigitalDisplay.danmuFacePictureSize.Value,
-                                                      widget.DigitalDisplay.danmuFacePictureSize.Value)
+                    face_url = contentdata["sender_uinfo"]["base"].get("face", "")
+                    if not face_url:
+                        card_res = get_b_a_g().get_bilibili_user_card(u_id, True)
+                        face_url = (((card_res.get("data") or {}).get("data") or {}).get("card") or {}).get("face", "") if card_res else ""
+                    user_face_picture, face_picture_x, face_picture_y = cache_face(face_url)
                     timestamp = content["send_time"]
                     message_data = contentdata["toast_msg"]
                     privilege_level = contentdata["guard_info"]["guard_level"]
                     guard_dict[u_id] = privilege_level
-                    identity_title = "member"  # 舰长
-                    fleet_title = {'1': '总督', '2': '提督', '3': '舰长'}[str(privilege_level)]
-                    if widget.CheckBox.medalOtherDisplay.Bool:
-                        fleet_badge = f'https://blc.huixinghao.cn/static/img/icons/guard-level-{privilege_level}.png'
-                    fleet_badge_path = f"./img/fleet/{fleet_title}.png"
-                    if not os.path.exists(
-                            pathlib.Path(GlobalVariableOfData.scriptsDataDirpath / fleet_badge_path.replace("./", ''))):
-                        pathlib.Path(
-                            GlobalVariableOfData.scriptsDataDirpath / fleet_badge_path.replace("./", '')).parent.mkdir(
-                            parents=True, exist_ok=True)
-                        pillow_img = Tools.url2pillow_image(fleet_badge, url2pillow_image_headers)["PilImg"]
-                        pillow_img.save(
-                            pathlib.Path(GlobalVariableOfData.scriptsDataDirpath / fleet_badge_path.replace("./", '')))
-                    fleet_badge = fleet_badge_path
+                    fleet_title = guard_title_map.get(str(privilege_level), '')
+                    badge_url = f'https://blc.huixinghao.cn/static/img/icons/guard-level-{privilege_level}.png' if widget.CheckBox.medalOtherDisplay.Bool else ''
+                    fleet_badge = cache_fleet_badge(fleet_title, badge_url) if badge_url else ''
                     membership_header_color = contentdata["option"]["color"]
-
-                    # 用户信息
-                    username = contentdata['sender_uinfo']['base']['name']
-                    uid = contentdata['sender_uinfo']['uid']
-                    guard_level = contentdata['guard_info']['guard_level']
-                    role_name = contentdata['guard_info']['role_name']
-                    price = contentdata['pay_info']['price'] / 1000  # 转换为元
+                    price = contentdata['pay_info']['price'] / 1000
                     unit = contentdata['pay_info']['unit']
+                    guard_name = guard_title_map.get(str(privilege_level), f"未知({privilege_level})")
 
-                    # 格式化大航海等级显示
-                    guard_map = {1: "总督", 2: "提督", 3: "舰长"}
-                    guard_name = guard_map.get(guard_level, f"未知({guard_level})")
-
-                    # 转发到 WebSocket
                     asyncio.create_task(ws_server.send_danmu_message({
                         "type": "user_toast_v2",
                         "uName": u_name,
@@ -14309,86 +13418,31 @@ class ButtonFunction:
                         "messageData": message_data,
                         "fleetBadge": fleet_badge,
                         "membershipHeaderColor": membership_header_color,
-                        "identityTitle": identity_title,
+                        "identityTitle": "member",
                         "privilegeLevel": privilege_level,
                         "fleetTitle": fleet_title,
-
-                        "user": username,
-                        "uid": uid,
-                        "guard_level": guard_level,
+                        "user": u_name,
+                        "uid": u_id,
+                        "guard_level": privilege_level,
                         "guard_name": guard_name,
                         "price": price,
                         "unit": unit,
-                        "message": f"{username}开通{guard_name} {price}元/{unit}",
+                        "message": f"{u_name}开通{guard_name} {price}元/{unit}",
                     }))
 
-                def POPULARITY_RED_POCKET_V2_NEW():
-                    u_name = ""
-                    u_id = ""
-                    user_face_picture = ""
-                    face_picture_x = ""
-                    face_picture_y = ""
-                    timestamp = ""
-                    price = ""
-                    price_level = ""
-                    message_primary_color = ""
-                    message_secondary_color = ""
-                    message_data = ""
-                    show_only_header = False
-
-                    u_name = content['data']['uname']
-
-                    u_id = content['data']['uid']
-
-                    user_face_picture = f'./img/face/{re.split("/", content["data"]["sender_info"]["base"]["face"])[-1]}'
-                    if not os.path.exists(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')):
-                        pathlib.Path(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')).parent.mkdir(
-                            parents=True, exist_ok=True)
-                        # 先检查返回值
-                        result = Tools.url2pillow_image(content["data"]["sender_info"]["base"]["face"],
-                                                        url2pillow_image_headers)
-                        if result and "PilImg" in result and result["PilImg"] is not None:
-                            pillow_img = result["PilImg"]
-                            pillow_img.save(pathlib.Path(
-                                GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                            face_picture_x, face_picture_y = pillow_img.size
-                    else:
-                        pillow_img = Image.open(
-                            pathlib.Path(GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                        face_picture_x, face_picture_y = pillow_img.size
-                    face_picture_x, face_picture_y = (widget.DigitalDisplay.danmuFacePictureSize.Value,
-                                                      widget.DigitalDisplay.danmuFacePictureSize.Value)
-
-                    timestamp = content['data']['start_time']
-
-                    price = content['data']['price'] / 10
-
-                    message_bg_color, price_level = get_color_by_amount(int(price))
-
-                    message_primary_color = message_bg_color["primary_color"]
-
-                    message_secondary_color = message_bg_color["secondary_color"]
-
-                    message_data = f"{content['data']['uname']}{content['data']['action']}{content['data']['gift_name']}"
-
-                    show_only_header = False
-
+                def handle_red_pocket_new():
                     contentdata = content['data']
-                    ufo = contentdata['uname']
-                    mfo = ""
-                    if contentdata['medal_info']['medal_name']:
-                        medali = contentdata['medal_info']
-                        mfo = f"【{medali['medal_name']}|{medali['medal_level']}】"
-                    wfo = ''
-                    if contentdata['wealth_level'] != 0:
-                        wfo = f"[{contentdata['wealth_level']}]"
-                    tfo = ''
-                    tfo += contentdata['action']
-                    coin = contentdata['price'] / 10
-                    tfo += f"\t{coin}"
-                    # 转发到 WebSocket
+                    u_name = contentdata['uname']
+                    u_id = contentdata['uid']
+                    face_url = (contentdata.get("sender_info") or {}).get("base", {}).get("face", "")
+                    user_face_picture, face_picture_x, face_picture_y = cache_face(face_url)
+                    timestamp = contentdata['start_time']
+                    price = contentdata['price'] / 10
+                    message_bg_color, price_level = get_color_by_amount(int(price))
+                    medal_info = contentdata.get('medal_info') or {}
+                    mfo = f"【{medal_info['medal_name']}|{medal_info['medal_level']}】" if medal_info.get('medal_name') else ""
+                    wfo = f"[{contentdata['wealth_level']}]" if contentdata.get('wealth_level') else ''
+
                     asyncio.create_task(ws_server.send_danmu_message({
                         "type": "red_pocket_v2",
                         "uName": u_name,
@@ -14399,420 +13453,173 @@ class ButtonFunction:
                         "timestamp": timestamp,
                         "price": price,
                         "priceLevel": price_level,
-                        "messagePrimaryColor": message_primary_color,
-                        "messageSecondaryColor": message_secondary_color,
-                        "messageData": message_data,
-                        "showOnlyHeader": show_only_header,
-
-                        "user": ufo,
+                        "messagePrimaryColor": message_bg_color["primary_color"],
+                        "messageSecondaryColor": message_bg_color["secondary_color"],
+                        "messageData": f"{u_name}{contentdata['action']}{contentdata['gift_name']}",
+                        "showOnlyHeader": False,
+                        "user": u_name,
                         "medal": mfo,
                         "wealth": wfo,
                         "action": contentdata['action'],
                     }))
 
-                def POPULARITY_RED_POCKET_V2_START():
-                    u_name = content['data']['sender_name']
-                    u_id = ""
-                    user_face_picture = f'./img/face/{re.split("/", r"https://s1.hdslb.com/bfs/live/2b3de8fa9eddebfab4d62b3a953a90da2a4ab81c.png@100w_100h.webp")[-1]}'
-                    if not os.path.exists(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')):
-                        pathlib.Path(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')).parent.mkdir(
-                            parents=True, exist_ok=True)
-                        # 先检查返回值
-                        result = Tools.url2pillow_image(
-                            r"https://s1.hdslb.com/bfs/live/2b3de8fa9eddebfab4d62b3a953a90da2a4ab81c.png@100w_100h.webp",
-                            url2pillow_image_headers)
-                        if result and "PilImg" in result and result["PilImg"] is not None:
-                            pillow_img = result["PilImg"]
-                            pillow_img.save(pathlib.Path(
-                                GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                            face_picture_x, face_picture_y = pillow_img.size
-                    else:
-                        pillow_img = Image.open(
-                            pathlib.Path(GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                        face_picture_x, face_picture_y = pillow_img.size
-                    face_picture_x, face_picture_y = (widget.DigitalDisplay.danmuFacePictureSize.Value,
-                                                      widget.DigitalDisplay.danmuFacePictureSize.Value)
-                    timestamp = content['data']['start_time']
-                    price = content['data']['total_price'] / 1000
+                def handle_red_pocket_start():
+                    contentdata = content['data']
+                    user_face_picture, face_picture_x, face_picture_y = cache_face(red_pocket_icon_url)
+                    price = contentdata['total_price'] / 1000
                     message_bg_color, price_level = get_color_by_amount(int(price))
-                    message_primary_color = message_bg_color["primary_color"]
-                    message_secondary_color = message_bg_color["secondary_color"]
-                    message_data = f"{content['data']['danmu']}"
-                    show_only_header = False
-                    countdown_duration = content['data']['last_time'] * 1000
                     asyncio.create_task(ws_server.send_danmu_message({
                         "type": "red_pocket_v2_start",
-                        "uName": u_name,
-                        "uId": u_id,
+                        "uName": contentdata['sender_name'],
+                        "uId": "",
                         "facePicture": user_face_picture,
                         "facePictureX": face_picture_x,
                         "facePictureY": face_picture_y,
-                        "timestamp": timestamp,
+                        "timestamp": contentdata['start_time'],
                         "price": price,
                         "priceLevel": price_level,
-                        "messagePrimaryColor": message_primary_color,
-                        "messageSecondaryColor": message_secondary_color,
-                        "messageData": message_data,
-                        "showOnlyHeader": show_only_header,
-                        "countdownDuration": countdown_duration
+                        "messagePrimaryColor": message_bg_color["primary_color"],
+                        "messageSecondaryColor": message_bg_color["secondary_color"],
+                        "messageData": f"{contentdata['danmu']}",
+                        "showOnlyHeader": False,
+                        "countdownDuration": contentdata['last_time'] * 1000
                     }))
 
-                def POPULARITY_RED_POCKET_V2_WINNER_LIST():
-                    user_name = ""  # 昵称
-                    """发送者昵称"""
-                    user_face_picture = ''  # 头像
-                    """头像"""
-                    face_picture_x = '40'  # 头像宽度
-                    """头像宽度"""
-                    face_picture_y = '40'  # 头像高度
-                    """头像高度"""
-                    user_id = ''  # id
-                    """发送者id"""
-                    identity_title = ''  # 身份头衔：管理员 moderator，船员 member，主播 owner，普通为空
-                    """身份头衔"""
-                    privilege_level = '0'  # 特权级别 1,2,3,0
-                    """特权级别"""
-                    fleet_title = ''  # 舰队称号
-                    """舰队称号"""
-                    fan_medal_name = ''
-                    """粉丝勋章名称"""
-                    fan_medal_level = '0'
-                    """粉丝勋章等级"""
-                    fan_medal_color_start = ''
-                    """粉丝勋章开始颜色"""
-                    fan_medal_color_end = ''
-                    """粉丝勋章结束颜色"""
-                    fan_medal_color_border = ''
-                    """粉丝勋章边框颜色"""
-                    fan_medal_color_text = ''
-                    """粉丝勋章文本色"""
-                    fan_medal_color_level = ''
-                    """粉丝勋章等级颜色"""
-                    fleet_badge = ''  # 舰队徽章
-                    """舰队徽章"""
-                    message_data = []  # 消息数据
-                    """消息数据"""
-                    timestamp = '0'  # 发送时间
-                    """发送时间"""
-                    is_admin = False  # 是否管理员
-                    """是否管理员"""
-                    is_fan_group = False  # 是否有粉丝勋章
-                    """是否有粉丝勋章"""
-
-                    user_name = "红包中奖"
-
-                    user_face_picture = f'./img/face/{re.split("/", r"https://s1.hdslb.com/bfs/live/2b3de8fa9eddebfab4d62b3a953a90da2a4ab81c.png@100w_100h.webp")[-1]}'
-                    if not os.path.exists(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')):
-                        pathlib.Path(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')).parent.mkdir(
-                            parents=True, exist_ok=True)
-                        # 先检查返回值
-                        result = Tools.url2pillow_image(
-                            r"https://s1.hdslb.com/bfs/live/2b3de8fa9eddebfab4d62b3a953a90da2a4ab81c.png@100w_100h.webp",
-                            url2pillow_image_headers)
-                        if result and "PilImg" in result and result["PilImg"] is not None:
-                            pillow_img = result["PilImg"]
-                            pillow_img.save(pathlib.Path(
-                                GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                            face_picture_x, face_picture_y = pillow_img.size
-
-                    else:
-                        pillow_img = Image.open(
-                            pathlib.Path(GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')))
-                        face_picture_x, face_picture_y = pillow_img.size
-                    face_picture_x, face_picture_y = (widget.DigitalDisplay.danmuFacePictureSize.Value,
-                                                      widget.DigitalDisplay.danmuFacePictureSize.Value)
-
-                    def convert_red_pocket_winners(data):
-                        """
-                        将红包中奖名单数据转换为消息数组格式
-                        """
-                        message_list = []
-
-                        # 按奖品ID分组中奖用户
-                        award_users = {}
-                        for winner in data["winner_info"]:
-                            award_id = winner[3]  # 奖品ID
-                            user_name = winner[1]  # 用户名
-
-                            if award_id not in award_users:
-                                award_users[award_id] = []
-                            award_users[award_id].append(user_name)
-
-                        # 动态确定奖品显示顺序：按中奖人数从多到少排序
-                        # 如果有相同中奖人数，则按奖品价值从高到低排序
-                        award_order = sorted(
-                            list(award_users.keys()),
-                            key=lambda x: (
-                                -len(award_users.get(x, [])),  # 中奖人数从多到少
-                                -data["awards"].get(str(x), {}).get("award_price", 0)  # 价值从高到低
-                            )
-                        )
-
-                        # 确保所有奖品都被包含，即使没有中奖者
-                        all_award_ids = set(int(aid) for aid in data["awards"].keys())
-                        missing_awards = all_award_ids - set(award_order)
-                        award_order.extend(missing_awards)
-
-                        # 为每个奖品生成消息项
-                        for award_id in award_order:
-                            award_info = data["awards"].get(str(award_id))
-                            if not award_info:
-                                continue
-
-                            # 添加奖品图片
-                            message_list.append({
-                                'type': 'image',
-                                'alt': award_info["award_name"],
-                                'width': '40px',
-                                'height': '40px',
-                                'src': award_info["award_pic"]
-                            })
-
-                            # 添加中奖用户文本
-                            users = award_users.get(award_id, [])
-                            if users:
-                                text = "\\".join(users)  # 用反斜杠连接用户名
-                            else:
-                                text = "【无】"
-
-                            message_list.append({
-                                'type': 'text',
-                                'text': text
-                            })
-
-                        return message_list
-
-                    message_data = convert_red_pocket_winners(content['data'])
-
-                    timestamp = time.time()
-
-                    is_admin = True
-
+                def handle_red_pocket_winners():
                     contentdata = content['data']
+                    user_face_picture, face_picture_x, face_picture_y = cache_face(red_pocket_icon_url)
 
-                    # 红包信息
-                    lot_id = contentdata['lot_id']
-                    total_num = contentdata['total_num']
-
-                    # 中奖用户信息
+                    award_users = {}
                     winner_list = []
-                    for winner in contentdata['winner_info']:
-                        user_mid = winner[0]
-                        user_name = winner[1]
-                        gift_id = winner[3]
-
-                        # 获取礼物信息
-                        gift_info = contentdata['awards'].get(str(gift_id), {})
+                    awards_map = contentdata.get("awards") or {}
+                    for winner in contentdata.get("winner_info") or []:
+                        winner_mid, winner_uname, _, award_id = winner[0], winner[1], winner[2], winner[3]
+                        award_users.setdefault(award_id, []).append(winner_uname)
+                        gift_info = awards_map.get(str(award_id), {})
                         gift_name = gift_info.get('award_name', '未知礼物')
                         gift_price = gift_info.get('award_price', 0)
+                        winner_list.append(f"{winner_uname}({winner_mid})获得[{gift_name}]({gift_price / 1000}￥)")
 
-                        winner_info = f"{user_name}({user_mid})获得[{gift_name}]({gift_price / 1000}￥)"
-                        winner_list.append(winner_info)
+                    award_order = sorted(
+                        list(award_users.keys()),
+                        key=lambda x: (-len(award_users.get(x, [])), -awards_map.get(str(x), {}).get("award_price", 0))
+                    )
+                    missing_awards = set(int(aid) for aid in awards_map.keys()) - set(award_order)
+                    award_order.extend(missing_awards)
 
-                    display_winners = winner_list
-                    winners_str = "、".join(display_winners)
+                    message_data = []
+                    for award_id in award_order:
+                        award_info = awards_map.get(str(award_id))
+                        if not award_info:
+                            continue
+                        message_data.append({
+                            'type': 'image',
+                            'alt': award_info["award_name"],
+                            'width': '40px',
+                            'height': '40px',
+                            'src': award_info["award_pic"]
+                        })
+                        users = award_users.get(award_id, [])
+                        message_data.append({
+                            'type': 'text',
+                            'text': "\\".join(users) if users else "【无】"
+                        })
 
-                    # 转发到 WebSocket
+                    lot_id = contentdata['lot_id']
+                    total_num = contentdata['total_num']
                     asyncio.create_task(ws_server.send_danmu_message({
                         "type": "red_pocket_winners",
-                        "uName": user_name,
+                        "uName": "红包中奖",
                         "facePicture": user_face_picture,
                         "facePictureX": face_picture_x,
                         "facePictureY": face_picture_y,
-                        "uId": user_id,
-                        "identityTitle": identity_title,
-                        "privilegeLevel": privilege_level,
-                        "fleetTitle": fleet_title,
-                        "fanMedalName": fan_medal_name,
-                        "fanMedalLevel": fan_medal_level,
-                        "fanMedalColorStart": fan_medal_color_start,
-                        "fanMedalColorEnd": fan_medal_color_end,
-                        "fanMedalColorBorder": fan_medal_color_border,
-                        "fanMedalColorText": fan_medal_color_text,
-                        "fanMedalColorLevel": fan_medal_color_level,
+                        "uId": "",
+                        "identityTitle": "",
+                        "privilegeLevel": "0",
+                        "fleetTitle": "",
+                        "fanMedalName": "",
+                        "fanMedalLevel": "0",
+                        "fanMedalColorStart": "",
+                        "fanMedalColorEnd": "",
+                        "fanMedalColorBorder": "",
+                        "fanMedalColorText": "",
+                        "fanMedalColorLevel": "",
                         "fanMedalTextSize": widget.DigitalDisplay.danmuFanMedalTextSize.Value,
-                        "fleetBadge": fleet_badge,
+                        "fleetBadge": "",
                         "messageData": message_data,
                         "messageTextSize": widget.DigitalDisplay.danmuMessageTextSize.Value,
-                        "timestamp": timestamp,
+                        "timestamp": time.time(),
                         "timeTextSize": widget.DigitalDisplay.danmuTimeTextSize.Value,
-                        "isAdmin": is_admin,
-                        "isFanGroup": is_fan_group,
+                        "isAdmin": True,
+                        "isFanGroup": False,
                         "lineBreakDisplay": widget.CheckBox.lineBreakDisplay.Bool,
                         "isTimestampDisplay": widget.CheckBox.timestampDisplay.Bool,
-
                         "lot_id": lot_id,
                         "total_num": total_num,
                         "winners": winner_list,
-                        "message": f"红包{lot_id} 共{total_num}个礼物 {winners_str}",
+                        "message": f"红包{lot_id} 共{total_num}个礼物 {'、'.join(winner_list)}",
                     }))
 
-                def INTERACT_WORD_V2():
+                def handle_interact_word_v2():
                     if not widget.CheckBox.enterRoomDisplay.Bool:
                         return
-                    user_name = ''  # 昵称
-                    """发送者昵称"""
-                    user_face_picture = ''  # 头像
-                    """头像"""
-                    face_picture_x = '40'  # 头像宽度
-                    """头像宽度"""
-                    face_picture_y = '40'  # 头像高度
-                    """头像高度"""
-                    user_id = ''  # id
-                    """发送者id"""
-                    identity_title = ''  # 身份头衔：管理员 moderator，船员 member，主播 owner，普通为空
-                    """身份头衔"""
-                    privilege_level = '0'  # 特权级别 1,2,3,0
-                    """特权级别"""
-                    fleet_title = ''  # 舰队称号
-                    """舰队称号"""
-                    fan_medal_name = ''
-                    """粉丝勋章名称"""
-                    fan_medal_level = '0'
-                    """粉丝勋章等级"""
-                    fan_medal_color_start = ''
-                    """粉丝勋章开始颜色"""
-                    fan_medal_color_end = ''
-                    """粉丝勋章结束颜色"""
-                    fan_medal_color_border = ''
-                    """粉丝勋章边框颜色"""
-                    fan_medal_color_text = ''
-                    """粉丝勋章文本色"""
-                    fan_medal_color_level = ''
-                    """粉丝勋章等级颜色"""
-                    fleet_badge = ''  # 舰队徽章
-                    """舰队徽章"""
-                    message_data = []  # 消息数据
-                    """消息数据"""
-                    timestamp = '0'  # 发送时间
-                    """发送时间"""
-                    is_admin = False  # 是否管理员
-                    """是否管理员"""
-                    is_fan_group = False  # 是否有粉丝勋章
-                    """是否有粉丝勋章"""
-
-                    # 用户交互消息【Proto格式】
                     contentdata = content['data']
-
+                    uinfo = contentdata["uinfo"]
                     user_name = contentdata['uname']
+                    user_face_picture, face_picture_x, face_picture_y = cache_face(uinfo["base"].get("face", ""))
+                    user_id = uinfo["uid"]
 
-                    user_face_picture = f'./img/face/{re.split("/", contentdata["uinfo"]["base"]["face"])[-1]}'
-                    if not os.path.exists(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')):
-                        pathlib.Path(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', '')).parent.mkdir(
-                            parents=True, exist_ok=True)
-                        # 先检查返回值
-                        result = Tools.url2pillow_image(contentdata["uinfo"]["base"]["face"], url2pillow_image_headers)
-                        if result and "PilImg" in result and result["PilImg"] is not None:
-                            pillow_img = result["PilImg"]
-                            pillow_img.save(
-                                GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', ''))
-                            face_picture_x, face_picture_y = pillow_img.size
-                        else:
-                            log_save(obs.LOG_INFO, f"无法获取图片: {result['Message']}")
-                    else:
-                        pillow_img = Image.open(
-                            GlobalVariableOfData.scriptsDataDirpath / user_face_picture.replace('./', ''))
-                        face_picture_x, face_picture_y = pillow_img.size
-                    face_picture_x, face_picture_y = (widget.DigitalDisplay.danmuFacePictureSize.Value,
-                                                      widget.DigitalDisplay.danmuFacePictureSize.Value)
-
-                    user_id = contentdata["uinfo"]["uid"]
-
+                    identity_title = ''
+                    privilege_level = '0'
+                    fleet_title = ''
+                    fleet_badge = ''
                     if user_id in guard_dict:
-                        identity_title = "member"  # 舰长
+                        identity_title = "member"
                         privilege_level = guard_dict[user_id]
-                        fleet_title = {'1': '总督', '2': '提督', '3': '舰长'}[
-                            str(privilege_level)]  # if is_medal_other_display:
-                        #     fleet_badge = f'https://blc.huixinghao.cn/static/img/icons/guard-level-{privilege_level}.png'
-                    if user_id == get_b_a_g().get_room_base_info(int(widget.ComboBox.danmuRoom.Value))["data"]["uid"]:
-                        identity_title = "owner"  # 房主
+                        fleet_title = guard_title_map.get(str(privilege_level), '')
+                    if room_owner_uid is not None and user_id == room_owner_uid:
+                        identity_title = "owner"
 
-                    medal = contentdata["uinfo"]["medal"]
-                    if medal["level"]:
-                        # 检查点亮条件
+                    fan_medal_name = ''
+                    fan_medal_level = '0'
+                    fan_medal_color_start = ''
+                    fan_medal_color_end = ''
+                    fan_medal_color_border = ''
+                    fan_medal_color_text = ''
+                    fan_medal_color_level = ''
+                    medal = uinfo.get("medal") or {}
+                    if medal.get("level"):
                         light_ok = widget.CheckBox.medalUnLightDisplay.Bool or medal.get("is_light", False)
-                        # 检查归属条件
-                        owner_ok = widget.CheckBox.medalOtherDisplay.Bool or medal.get("ruid") == \
-                                   get_b_a_g().get_room_base_info(int(widget.ComboBox.danmuRoom.Value))["data"]["uid"]
-                        # 同时满足两个条件才显示
+                        owner_ok = widget.CheckBox.medalOtherDisplay.Bool or (
+                            room_owner_uid is not None and medal.get("ruid") == room_owner_uid
+                        )
                         if light_ok and owner_ok:
                             fan_medal_name = medal["name"]
-                            """粉丝勋章名称"""
                             fan_medal_level = medal["level"]
-                            """粉丝勋章等级"""
                             fan_medal_color_start = medal["v2_medal_color_start"]
-                            """粉丝勋章开始颜色"""
                             fan_medal_color_end = medal["v2_medal_color_end"]
-                            """粉丝勋章结束颜色"""
                             fan_medal_color_border = medal["v2_medal_color_border"]
-                            """粉丝勋章边框颜色"""
                             fan_medal_color_text = medal["v2_medal_color_text"]
-                            """粉丝勋章文本色"""
                             fan_medal_color_level = medal["v2_medal_color_level"]
-                            """粉丝勋章等级颜色"""
-                            if fleet_title:
-                                fleet_badge_path = f"./img/fleet/{fleet_title}.png"
-                                if not os.path.exists(pathlib.Path(
-                                        GlobalVariableOfData.scriptsDataDirpath / fleet_badge_path.replace('./', ''))):
-                                    pathlib.Path(
-                                        GlobalVariableOfData.scriptsDataDirpath / fleet_badge_path.replace('./',
-                                                                                                           '')).parent.mkdir(
-                                        parents=True, exist_ok=True)
-                                    pillow_img = Tools.url2pillow_image(medal['guard_icon'], url2pillow_image_headers)[
-                                        "PilImg"]
-                                    pillow_img.save(pathlib.Path(
-                                        GlobalVariableOfData.scriptsDataDirpath / fleet_badge_path.replace('./', '')))
-                                fleet_badge = fleet_badge_path
-                                """舰长勋章图标url"""
+                            if fleet_title and medal.get('guard_icon'):
+                                fleet_badge = cache_fleet_badge(fleet_title, medal['guard_icon'])
 
-                    message_data = [
-                        {
-                            'type': 'text',
-                            'color': contentdata["uinfo"]["base"]["name_color_str"],
-                            'shadow': "rgb(0 0 0) 0px 0px 5px, rgb(255 0 0) 0px 0px 10px, rgb(51, 204, 255) 0px 0px 15px, rgb(255 196 0) 0px 0px 20px, rgb(72 255 0) 0px 0px 25px",
-                            'text': f"{contentdata['msg_type']}❓进入直播间或关注消息或分享直播间"
-                        }
-                    ]
-                    if contentdata['msg_type'] == 1:
-                        message_data = [
-                            {
-                                'type': 'text',
-                                'color': contentdata["uinfo"]["base"]["name_color_str"],
-                                'shadow': "rgb(0 0 0) 0px 0px 5px, rgb(255 0 0) 0px 0px 10px, rgb(51, 204, 255) 0px 0px 15px, rgb(255 196 0) 0px 0px 20px, rgb(72 255 0) 0px 0px 25px",
-                                'text': f"🏠进入直播间"
-                            }
-                        ]
-                    elif contentdata['msg_type'] == 2:
-                        message_data = [
-                            {
-                                'type': 'text',
-                                'color': contentdata["uinfo"]["base"]["name_color_str"],
-                                'shadow': "rgb(0 0 0) 0px 0px 5px, rgb(255 0 0) 0px 0px 10px, rgb(51, 204, 255) 0px 0px 15px, rgb(255 196 0) 0px 0px 20px, rgb(72 255 0) 0px 0px 25px",
-                                'text': f"⭐关注直播间"
-                            }
-                        ]
-                    elif contentdata['msg_type'] == 3:
-                        message_data = [
-                            {
-                                'type': 'text',
-                                'color': contentdata["uinfo"]["base"]["name_color_str"],
-                                'shadow': "rgb(0 0 0) 0px 0px 5px, rgb(255 0 0) 0px 0px 10px, rgb(51, 204, 255) 0px 0px 15px, rgb(255 196 0) 0px 0px 20px, rgb(72 255 0) 0px 0px 25px",
-                                'text': f"💫分享直播间"
-                            }
-                        ]
+                    msg_type_map = {
+                        1: "🏠进入直播间",
+                        2: "⭐关注直播间",
+                        3: "💫分享直播间",
+                    }
+                    interact_text = msg_type_map.get(
+                        contentdata['msg_type'],
+                        f"{contentdata['msg_type']}❓进入直播间或关注消息或分享直播间"
+                    )
+                    message_data = [{
+                        'type': 'text',
+                        'color': uinfo["base"]["name_color_str"],
+                        'shadow': "rgb(0 0 0) 0px 0px 5px, rgb(255 0 0) 0px 0px 10px, rgb(51, 204, 255) 0px 0px 15px, rgb(255 196 0) 0px 0px 20px, rgb(72 255 0) 0px 0px 25px",
+                        'text': interact_text
+                    }]
 
-                    timestamp = contentdata["timestamp"]
-
-                    if fan_medal_name and widget.CheckBox.medalDisplay.Bool:
-                        is_fan_group = True
-
-                    # 转发到 WebSocket
                     asyncio.create_task(ws_server.send_danmu_message({
                         "type": "interact",
                         "uName": user_name,
@@ -14834,82 +13641,66 @@ class ButtonFunction:
                         "fleetBadge": fleet_badge,
                         "messageData": message_data,
                         "messageTextSize": widget.DigitalDisplay.danmuMessageTextSize.Value,
-                        "timestamp": timestamp,
+                        "timestamp": contentdata["timestamp"],
                         "timeTextSize": widget.DigitalDisplay.danmuTimeTextSize.Value,
-                        "isAdmin": is_admin,
-                        "isFanGroup": is_fan_group,
+                        "isAdmin": False,
+                        "isFanGroup": bool(fan_medal_name and widget.CheckBox.medalDisplay.Bool),
                         "lineBreakDisplay": widget.CheckBox.lineBreakDisplay.Bool,
                         "isTimestampDisplay": widget.CheckBox.timestampDisplay.Bool,
                     }))
 
-                if content['cmd'] == "LIVE":
-                    LIVE()
+                cmd_handlers = {
+                    "LIVE": handle_live,
+                    "DANMU_MSG": handle_danmu_msg,
+                    "SUPER_CHAT_MESSAGE": lambda: handle_super_chat("super_chat"),
+                    "SUPER_CHAT_MESSAGE_JPN": lambda: handle_super_chat("super_chat_jpn"),
+                    "SEND_GIFT": handle_send_gift,
+                    "USER_TOAST_MSG_V2": handle_user_toast_v2,
+                    "POPULARITY_RED_POCKET_V2_NEW": handle_red_pocket_new,
+                    "POPULARITY_RED_POCKET_V2_START": handle_red_pocket_start,
+                    "POPULARITY_RED_POCKET_V2_WINNER_LIST": handle_red_pocket_winners,
+                    "INTERACT_WORD_V2": handle_interact_word_v2,
+                }
+                handler = cmd_handlers.get(content.get('cmd'))
+                if handler is not None:
+                    try:
+                        handler()
+                    except Exception as e:
+                        log_save(obs.LOG_WARNING, f"处理弹幕消息 {content.get('cmd')} 失败: {e}")
 
-                elif content['cmd'] == "DANMU_MSG":
-                    DANMU_MSG()
-
-                elif content['cmd'] == "SUPER_CHAT_MESSAGE":
-                    SUPER_CHAT_MESSAGE()
-
-                elif content['cmd'] == "SUPER_CHAT_MESSAGE_JPN":
-                    SUPER_CHAT_MESSAGE_JPN()
-
-                elif content['cmd'] == "SEND_GIFT":
-                    SEND_GIFT()
-
-                elif content['cmd'] == "USER_TOAST_MSG_V2":
-                    USER_TOAST_MSG_V2()
-
-                elif content['cmd'] == "POPULARITY_RED_POCKET_V2_NEW":
-                    POPULARITY_RED_POCKET_V2_NEW()
-
-                elif content['cmd'] == "POPULARITY_RED_POCKET_V2_START":
-                    POPULARITY_RED_POCKET_V2_START()
-
-                elif content['cmd'] == "POPULARITY_RED_POCKET_V2_WINNER_LIST":
-                    POPULARITY_RED_POCKET_V2_WINNER_LIST()
-
-                elif content['cmd'] == "INTERACT_WORD_V2":
-                    INTERACT_WORD_V2()
-
-            result = get_b_a_g().get_guard_list(
-                widget.ComboBox.danmuRoom.Value,
-                get_b_a_g().get_room_base_info(int(widget.ComboBox.danmuRoom.Value))["data"]["uid"],
-                page=1,
-                page_size=20,
-                typ=5,
-                include_total_list=True
-            )
             guard_dict = {}
-            if result["success"]:
-                total_list = result["data"].get("total_list", [])
-                for guard in total_list:
-                    uid = guard["uinfo"]["uid"]
-                    guard_level = guard["uinfo"]["guard"]["level"]
-                    guard_dict[uid] = guard_level
+            if room_owner_uid is not None:
+                guard_res = get_b_a_g().get_guard_list(
+                    target_room_id,
+                    room_owner_uid,
+                    page=1,
+                    page_size=20,
+                    typ=5,
+                    include_total_list=True
+                )
+                if guard_res and guard_res.get("success"):
+                    for guard in (guard_res.get("data") or {}).get("total_list", []):
+                        guard_dict[guard["uinfo"]["uid"]] = guard["uinfo"]["guard"]["level"]
 
-            ws_server = WebSocketServer(port=int(widget.TextBox.danmuWssProt.Text))
-            ws_server.registerCallback = lambda clients_count: log_save(obs.LOG_INFO,
-                                                                        f"新的网页客户端连接，当前连接数: {clients_count}")
-            ws_server.unregisterCallback = lambda clients_count: log_save(obs.LOG_INFO,
-                                                                          f"网页客户端断开，当前连接数: {clients_count}")
-            ws_server.startServerCallback = lambda host, port: log_save(obs.LOG_INFO,
-                                                                        f"弹幕转发服务器启动在 ws://{host}:{port}")
+            ws_server = WebSocketServer(port=wss_port)
+            ws_server.registerCallback = lambda clients_count: log_save(obs.LOG_INFO, f"新的网页客户端连接，当前连接数: {clients_count}")
+            ws_server.unregisterCallback = lambda clients_count: log_save(obs.LOG_INFO, f"网页客户端断开，当前连接数: {clients_count}")
+            ws_server.startServerCallback = lambda host, port: log_save(obs.LOG_INFO, f"弹幕转发服务器启动在 ws://{host}:{port}")
             ws_server.serverCancelledCallback = lambda: log_save(obs.LOG_INFO, "WebSocket 服务器被取消")
             ws_server.serverErroCallback = lambda ero: log_save(obs.LOG_INFO, f"WebSocket 服务器错误: {ero}")
             ws_server.serverStopCallback = lambda: log_save(obs.LOG_INFO, "WebSocket 服务器已停止")
 
-            cdm = get_b_l_d_m().connect_room(int(widget.ComboBox.danmuRoom.Value),
-                                             widget.DigitalDisplay.danmuNumCommentsClient.Value,
-                                             widget.DigitalDisplay.danmuIntervalNumCommentsClient.Value / 1000)
+            cdm = b_l_d_m.connect_room(
+                target_room_id,
+                widget.DigitalDisplay.danmuNumCommentsClient.Value,
+                widget.DigitalDisplay.danmuIntervalNumCommentsClient.Value / 1000
+            )
             cdm.o_m_d.max_size = widget.DigitalDisplay.danmuNumCacheEntries.Value
             cdm.o_m_d.ttl_seconds = widget.DigitalDisplay.danmuCacheDuration.Value
-            cdm.replyAuthenticationPackageCallable = lambda content: log_save(obs.LOG_INFO,
-                                                                              f"身份验证回复: {content}\n")
+            cdm.replyAuthenticationPackageCallable = lambda content: log_save(obs.LOG_INFO, f"身份验证回复: {content}\n")
             cdm.ordinaryBagCallable = danmu_processing
             cdm.sendAuthenticationPackageReplyCallable = reply_with_a_callback_after_verification
-            cdm.connectionFailureCallback = lambda delay, retry_count: log_save(obs.LOG_INFO,
-                                                                                f"连接失败，{delay}秒后重试... (重试次数: {retry_count})")
+            cdm.connectionFailureCallback = lambda delay, retry_count: log_save(obs.LOG_INFO, f"连接失败，{delay}秒后重试... (重试次数: {retry_count})")
             cdm.authenticationResponseTimeoutCallback = lambda: log_save(obs.LOG_INFO, "认证响应超时")
             cdm.authenticationFailureCallback = lambda e: log_save(obs.LOG_INFO, f"认证失败: {e}")
             cdm.heartRateCallback = send_heartbeat
@@ -14922,13 +13713,16 @@ class ButtonFunction:
             cdm.stopConnectionCallback = lambda: log_save(obs.LOG_INFO, "正在停止弹幕连接...")
             cdm.connectionStoppedCallback = lambda: log_save(obs.LOG_INFO, "弹幕连接已停止")
 
+            GlobalVariableOfData.ws_server = ws_server
+            GlobalVariableOfData.cdm = cdm
+
             server_task = asyncio.create_task(ws_server.run_forever())
-            await asyncio.sleep(1)  # 等待服务器启动
+            await asyncio.sleep(0.5)  # 等待服务器绑定端口
             log_save(obs.LOG_INFO, "WebSocket 服务器启动完成")
             try:
                 danmu_task = asyncio.create_task(cdm.start_async())
                 log_save(obs.LOG_INFO, "弹幕系统启动完成，等待消息...")
-                await asyncio.gather(server_task, danmu_task)
+                await asyncio.gather(server_task, danmu_task, return_exceptions=True)
             except KeyboardInterrupt:
                 log_save(obs.LOG_INFO, "收到中断信号，正在关闭...")
             except Exception as e:
@@ -14936,36 +13730,55 @@ class ButtonFunction:
             finally:
                 await ws_server.stop_server_async()
                 await cdm.stop_async()
+                GlobalVariableOfData.danmu_run_status = False
+                GlobalVariableOfData.danmu_running = False
+                GlobalVariableOfData.ws_server = None
+                GlobalVariableOfData.cdm = None
+                GlobalVariableOfData._danmu_loop = None
+                # 统一在此保存一次弹幕日志，避免多线程/多连接心跳竞态重复写文件
+                try:
+                    danmu_log_content = GlobalVariableOfData.get_danmu_log_recording()
+                    if danmu_log_content and GlobalVariableOfData.danmuLogDir:
+                        log_dir = Path(GlobalVariableOfData.danmuLogDir)
+                        log_dir.mkdir(parents=True, exist_ok=True)
+                        new_log_path = log_dir / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+                        with open(new_log_path, "w", encoding="utf-8") as f:
+                            f.write(danmu_log_content)
+                except Exception as log_err:
+                    log_save(obs.LOG_WARNING, f"保存弹幕日志失败: {log_err}")
 
-        if not GlobalVariableOfData.danmu_run_status:
-            log_save(obs.LOG_INFO, f"开启弹幕服务")
-            GlobalVariableOfData.danmu_running = True
+        log_save(obs.LOG_INFO, "开启弹幕服务")
+        GlobalVariableOfData.danmu_running = True
+        GlobalVariableOfData.danmu_run_status = 1
 
-            def start():
-                GlobalVariableOfData.danmuLog = ''
+        def start():
+            GlobalVariableOfData._danmu_log_lines = []
+            GlobalVariableOfData.danmuLog = ''
+            try:
                 asyncio.run(show_danmu())
+            except Exception as e:
+                log_save(obs.LOG_ERROR, f"弹幕服务线程异常退出: {e}")
+                GlobalVariableOfData.danmu_run_status = False
+                GlobalVariableOfData.danmu_running = False
+                GlobalVariableOfData.ws_server = None
+                GlobalVariableOfData.cdm = None
+                GlobalVariableOfData._danmu_loop = None
 
-            show_danmu_thread = threading.Thread(target=start)
-            show_danmu_thread.daemon = True
-            show_danmu_thread.start()
-        else:
-            log_save(obs.LOG_INFO, f"无法开启弹幕服务，弹幕服务正在运行")
-            return False
-        # -----------------------------------------------------------------------------------------------------------
-        # 更新脚本控制台中的控件-----------------------------------------------------------------------------------------
-        GlobalVariableOfData.update_widget_for_props_dict = {
+        show_danmu_thread = threading.Thread(target=start, daemon=True)
+        GlobalVariableOfData.server_thread = show_danmu_thread
+        show_danmu_thread.start()
+
+        ButtonFunction._refresh_ui({
             "danmu_props": {
                 widget.DigitalDisplay.danmuNumCommentsClient.Name,
                 widget.DigitalDisplay.danmuIntervalNumCommentsClient.Name,
                 widget.TextBox.danmuWssProt.Name,
-            }
-        }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+                widget.ComboBox.danmuRoom.Name,
+                widget.TextBox.danmuWebCss.Name,
+                widget.Group.danmuSend.Name,
+            },
+            "danmu_send_props": widget.props_Collection["danmu_send_props"],
+        })
         return True
 
     @staticmethod
@@ -14978,7 +13791,7 @@ class ButtonFunction:
         # -----------------------------------------------------------------------------------------------------------
         # 添加网页源-------------------------------------------------------------------------------------------------
         ButtonFunction.button_function_remove_danmu_browser()  # 先删除原有的弹幕浏览器源
-        html_content = """
+        html_content = r"""
         <!DOCTYPE html>
         <html lang="zh" nighteye="disabled">
             <head>
@@ -14986,8305 +13799,11 @@ class ButtonFunction:
                 <title>blivechat</title>
                 <style>
                     @charset "UTF-8";
-                    @font-face {
-                        font-family:element-icons;
-                        src:url(fonts/element-icons.woff) format("woff"),url(fonts/element-icons.ttf) format("truetype");
-                        font-weight:400;
-                        font-display:auto;
-                        font-style:normal
-                    }
-                    [class*=" el-icon-"],[class^=el-icon-] {
-                        font-family:element-icons!important;
-                        speak:none;
-                        font-style:normal;
-                        font-weight:400;
-                        font-variant:normal;
-                        text-transform:none;
-                        line-height:1;
-                        vertical-align:baseline;
-                        display:inline-block;
-                        -webkit-font-smoothing:antialiased;
-                        -moz-osx-font-smoothing:grayscale
-                    }
-                    .el-icon-ice-cream-round:before {
-                        content:"\e6a0"
-                    }
-                    .el-icon-ice-cream-square:before {
-                        content:"\e6a3"
-                    }
-                    .el-icon-lollipop:before {
-                        content:"\e6a4"
-                    }
-                    .el-icon-potato-strips:before {
-                        content:"\e6a5"
-                    }
-                    .el-icon-milk-tea:before {
-                        content:"\e6a6"
-                    }
-                    .el-icon-ice-drink:before {
-                        content:"\e6a7"
-                    }
-                    .el-icon-ice-tea:before {
-                        content:"\e6a9"
-                    }
-                    .el-icon-coffee:before {
-                        content:"\e6aa"
-                    }
-                    .el-icon-orange:before {
-                        content:"\e6ab"
-                    }
-                    .el-icon-pear:before {
-                        content:"\e6ac"
-                    }
-                    .el-icon-apple:before {
-                        content:"\e6ad"
-                    }
-                    .el-icon-cherry:before {
-                        content:"\e6ae"
-                    }
-                    .el-icon-watermelon:before {
-                        content:"\e6af"
-                    }
-                    .el-icon-grape:before {
-                        content:"\e6b0"
-                    }
-                    .el-icon-refrigerator:before {
-                        content:"\e6b1"
-                    }
-                    .el-icon-goblet-square-full:before {
-                        content:"\e6b2"
-                    }
-                    .el-icon-goblet-square:before {
-                        content:"\e6b3"
-                    }
-                    .el-icon-goblet-full:before {
-                        content:"\e6b4"
-                    }
-                    .el-icon-goblet:before {
-                        content:"\e6b5"
-                    }
-                    .el-icon-cold-drink:before {
-                        content:"\e6b6"
-                    }
-                    .el-icon-coffee-cup:before {
-                        content:"\e6b8"
-                    }
-                    .el-icon-water-cup:before {
-                        content:"\e6b9"
-                    }
-                    .el-icon-hot-water:before {
-                        content:"\e6ba"
-                    }
-                    .el-icon-ice-cream:before {
-                        content:"\e6bb"
-                    }
-                    .el-icon-dessert:before {
-                        content:"\e6bc"
-                    }
-                    .el-icon-sugar:before {
-                        content:"\e6bd"
-                    }
-                    .el-icon-tableware:before {
-                        content:"\e6be"
-                    }
-                    .el-icon-burger:before {
-                        content:"\e6bf"
-                    }
-                    .el-icon-knife-fork:before {
-                        content:"\e6c1"
-                    }
-                    .el-icon-fork-spoon:before {
-                        content:"\e6c2"
-                    }
-                    .el-icon-chicken:before {
-                        content:"\e6c3"
-                    }
-                    .el-icon-food:before {
-                        content:"\e6c4"
-                    }
-                    .el-icon-dish-1:before {
-                        content:"\e6c5"
-                    }
-                    .el-icon-dish:before {
-                        content:"\e6c6"
-                    }
-                    .el-icon-moon-night:before {
-                        content:"\e6ee"
-                    }
-                    .el-icon-moon:before {
-                        content:"\e6f0"
-                    }
-                    .el-icon-cloudy-and-sunny:before {
-                        content:"\e6f1"
-                    }
-                    .el-icon-partly-cloudy:before {
-                        content:"\e6f2"
-                    }
-                    .el-icon-cloudy:before {
-                        content:"\e6f3"
-                    }
-                    .el-icon-sunny:before {
-                        content:"\e6f6"
-                    }
-                    .el-icon-sunset:before {
-                        content:"\e6f7"
-                    }
-                    .el-icon-sunrise-1:before {
-                        content:"\e6f8"
-                    }
-                    .el-icon-sunrise:before {
-                        content:"\e6f9"
-                    }
-                    .el-icon-heavy-rain:before {
-                        content:"\e6fa"
-                    }
-                    .el-icon-lightning:before {
-                        content:"\e6fb"
-                    }
-                    .el-icon-light-rain:before {
-                        content:"\e6fc"
-                    }
-                    .el-icon-wind-power:before {
-                        content:"\e6fd"
-                    }
-                    .el-icon-baseball:before {
-                        content:"\e712"
-                    }
-                    .el-icon-soccer:before {
-                        content:"\e713"
-                    }
-                    .el-icon-football:before {
-                        content:"\e715"
-                    }
-                    .el-icon-basketball:before {
-                        content:"\e716"
-                    }
-                    .el-icon-ship:before {
-                        content:"\e73f"
-                    }
-                    .el-icon-truck:before {
-                        content:"\e740"
-                    }
-                    .el-icon-bicycle:before {
-                        content:"\e741"
-                    }
-                    .el-icon-mobile-phone:before {
-                        content:"\e6d3"
-                    }
-                    .el-icon-service:before {
-                        content:"\e6d4"
-                    }
-                    .el-icon-key:before {
-                        content:"\e6e2"
-                    }
-                    .el-icon-unlock:before {
-                        content:"\e6e4"
-                    }
-                    .el-icon-lock:before {
-                        content:"\e6e5"
-                    }
-                    .el-icon-watch:before {
-                        content:"\e6fe"
-                    }
-                    .el-icon-watch-1:before {
-                        content:"\e6ff"
-                    }
-                    .el-icon-timer:before {
-                        content:"\e702"
-                    }
-                    .el-icon-alarm-clock:before {
-                        content:"\e703"
-                    }
-                    .el-icon-map-location:before {
-                        content:"\e704"
-                    }
-                    .el-icon-delete-location:before {
-                        content:"\e705"
-                    }
-                    .el-icon-add-location:before {
-                        content:"\e706"
-                    }
-                    .el-icon-location-information:before {
-                        content:"\e707"
-                    }
-                    .el-icon-location-outline:before {
-                        content:"\e708"
-                    }
-                    .el-icon-location:before {
-                        content:"\e79e"
-                    }
-                    .el-icon-place:before {
-                        content:"\e709"
-                    }
-                    .el-icon-discover:before {
-                        content:"\e70a"
-                    }
-                    .el-icon-first-aid-kit:before {
-                        content:"\e70b"
-                    }
-                    .el-icon-trophy-1:before {
-                        content:"\e70c"
-                    }
-                    .el-icon-trophy:before {
-                        content:"\e70d"
-                    }
-                    .el-icon-medal:before {
-                        content:"\e70e"
-                    }
-                    .el-icon-medal-1:before {
-                        content:"\e70f"
-                    }
-                    .el-icon-stopwatch:before {
-                        content:"\e710"
-                    }
-                    .el-icon-mic:before {
-                        content:"\e711"
-                    }
-                    .el-icon-copy-document:before {
-                        content:"\e718"
-                    }
-                    .el-icon-full-screen:before {
-                        content:"\e719"
-                    }
-                    .el-icon-switch-button:before {
-                        content:"\e71b"
-                    }
-                    .el-icon-aim:before {
-                        content:"\e71c"
-                    }
-                    .el-icon-crop:before {
-                        content:"\e71d"
-                    }
-                    .el-icon-odometer:before {
-                        content:"\e71e"
-                    }
-                    .el-icon-time:before {
-                        content:"\e71f"
-                    }
-                    .el-icon-bangzhu:before {
-                        content:"\e724"
-                    }
-                    .el-icon-close-notification:before {
-                        content:"\e726"
-                    }
-                    .el-icon-microphone:before {
-                        content:"\e727"
-                    }
-                    .el-icon-turn-off-microphone:before {
-                        content:"\e728"
-                    }
-                    .el-icon-position:before {
-                        content:"\e729"
-                    }
-                    .el-icon-postcard:before {
-                        content:"\e72a"
-                    }
-                    .el-icon-message:before {
-                        content:"\e72b"
-                    }
-                    .el-icon-chat-line-square:before {
-                        content:"\e72d"
-                    }
-                    .el-icon-chat-dot-square:before {
-                        content:"\e72e"
-                    }
-                    .el-icon-chat-dot-round:before {
-                        content:"\e72f"
-                    }
-                    .el-icon-chat-square:before {
-                        content:"\e730"
-                    }
-                    .el-icon-chat-line-round:before {
-                        content:"\e731"
-                    }
-                    .el-icon-chat-round:before {
-                        content:"\e732"
-                    }
-                    .el-icon-set-up:before {
-                        content:"\e733"
-                    }
-                    .el-icon-turn-off:before {
-                        content:"\e734"
-                    }
-                    .el-icon-open:before {
-                        content:"\e735"
-                    }
-                    .el-icon-connection:before {
-                        content:"\e736"
-                    }
-                    .el-icon-link:before {
-                        content:"\e737"
-                    }
-                    .el-icon-cpu:before {
-                        content:"\e738"
-                    }
-                    .el-icon-thumb:before {
-                        content:"\e739"
-                    }
-                    .el-icon-female:before {
-                        content:"\e73a"
-                    }
-                    .el-icon-male:before {
-                        content:"\e73b"
-                    }
-                    .el-icon-guide:before {
-                        content:"\e73c"
-                    }
-                    .el-icon-news:before {
-                        content:"\e73e"
-                    }
-                    .el-icon-price-tag:before {
-                        content:"\e744"
-                    }
-                    .el-icon-discount:before {
-                        content:"\e745"
-                    }
-                    .el-icon-wallet:before {
-                        content:"\e747"
-                    }
-                    .el-icon-coin:before {
-                        content:"\e748"
-                    }
-                    .el-icon-money:before {
-                        content:"\e749"
-                    }
-                    .el-icon-bank-card:before {
-                        content:"\e74a"
-                    }
-                    .el-icon-box:before {
-                        content:"\e74b"
-                    }
-                    .el-icon-present:before {
-                        content:"\e74c"
-                    }
-                    .el-icon-sell:before {
-                        content:"\e6d5"
-                    }
-                    .el-icon-sold-out:before {
-                        content:"\e6d6"
-                    }
-                    .el-icon-shopping-bag-2:before {
-                        content:"\e74d"
-                    }
-                    .el-icon-shopping-bag-1:before {
-                        content:"\e74e"
-                    }
-                    .el-icon-shopping-cart-2:before {
-                        content:"\e74f"
-                    }
-                    .el-icon-shopping-cart-1:before {
-                        content:"\e750"
-                    }
-                    .el-icon-shopping-cart-full:before {
-                        content:"\e751"
-                    }
-                    .el-icon-smoking:before {
-                        content:"\e752"
-                    }
-                    .el-icon-no-smoking:before {
-                        content:"\e753"
-                    }
-                    .el-icon-house:before {
-                        content:"\e754"
-                    }
-                    .el-icon-table-lamp:before {
-                        content:"\e755"
-                    }
-                    .el-icon-school:before {
-                        content:"\e756"
-                    }
-                    .el-icon-office-building:before {
-                        content:"\e757"
-                    }
-                    .el-icon-toilet-paper:before {
-                        content:"\e758"
-                    }
-                    .el-icon-notebook-2:before {
-                        content:"\e759"
-                    }
-                    .el-icon-notebook-1:before {
-                        content:"\e75a"
-                    }
-                    .el-icon-files:before {
-                        content:"\e75b"
-                    }
-                    .el-icon-collection:before {
-                        content:"\e75c"
-                    }
-                    .el-icon-receiving:before {
-                        content:"\e75d"
-                    }
-                    .el-icon-suitcase-1:before {
-                        content:"\e760"
-                    }
-                    .el-icon-suitcase:before {
-                        content:"\e761"
-                    }
-                    .el-icon-film:before {
-                        content:"\e763"
-                    }
-                    .el-icon-collection-tag:before {
-                        content:"\e765"
-                    }
-                    .el-icon-data-analysis:before {
-                        content:"\e766"
-                    }
-                    .el-icon-pie-chart:before {
-                        content:"\e767"
-                    }
-                    .el-icon-data-board:before {
-                        content:"\e768"
-                    }
-                    .el-icon-data-line:before {
-                        content:"\e76d"
-                    }
-                    .el-icon-reading:before {
-                        content:"\e769"
-                    }
-                    .el-icon-magic-stick:before {
-                        content:"\e76a"
-                    }
-                    .el-icon-coordinate:before {
-                        content:"\e76b"
-                    }
-                    .el-icon-mouse:before {
-                        content:"\e76c"
-                    }
-                    .el-icon-brush:before {
-                        content:"\e76e"
-                    }
-                    .el-icon-headset:before {
-                        content:"\e76f"
-                    }
-                    .el-icon-umbrella:before {
-                        content:"\e770"
-                    }
-                    .el-icon-scissors:before {
-                        content:"\e771"
-                    }
-                    .el-icon-mobile:before {
-                        content:"\e773"
-                    }
-                    .el-icon-attract:before {
-                        content:"\e774"
-                    }
-                    .el-icon-monitor:before {
-                        content:"\e775"
-                    }
-                    .el-icon-search:before {
-                        content:"\e778"
-                    }
-                    .el-icon-takeaway-box:before {
-                        content:"\e77a"
-                    }
-                    .el-icon-paperclip:before {
-                        content:"\e77d"
-                    }
-                    .el-icon-printer:before {
-                        content:"\e77e"
-                    }
-                    .el-icon-document-add:before {
-                        content:"\e782"
-                    }
-                    .el-icon-document:before {
-                        content:"\e785"
-                    }
-                    .el-icon-document-checked:before {
-                        content:"\e786"
-                    }
-                    .el-icon-document-copy:before {
-                        content:"\e787"
-                    }
-                    .el-icon-document-delete:before {
-                        content:"\e788"
-                    }
-                    .el-icon-document-remove:before {
-                        content:"\e789"
-                    }
-                    .el-icon-tickets:before {
-                        content:"\e78b"
-                    }
-                    .el-icon-folder-checked:before {
-                        content:"\e77f"
-                    }
-                    .el-icon-folder-delete:before {
-                        content:"\e780"
-                    }
-                    .el-icon-folder-remove:before {
-                        content:"\e781"
-                    }
-                    .el-icon-folder-add:before {
-                        content:"\e783"
-                    }
-                    .el-icon-folder-opened:before {
-                        content:"\e784"
-                    }
-                    .el-icon-folder:before {
-                        content:"\e78a"
-                    }
-                    .el-icon-edit-outline:before {
-                        content:"\e764"
-                    }
-                    .el-icon-edit:before {
-                        content:"\e78c"
-                    }
-                    .el-icon-date:before {
-                        content:"\e78e"
-                    }
-                    .el-icon-c-scale-to-original:before {
-                        content:"\e7c6"
-                    }
-                    .el-icon-view:before {
-                        content:"\e6ce"
-                    }
-                    .el-icon-loading:before {
-                        content:"\e6cf"
-                    }
-                    .el-icon-rank:before {
-                        content:"\e6d1"
-                    }
-                    .el-icon-sort-down:before {
-                        content:"\e7c4"
-                    }
-                    .el-icon-sort-up:before {
-                        content:"\e7c5"
-                    }
-                    .el-icon-sort:before {
-                        content:"\e6d2"
-                    }
-                    .el-icon-finished:before {
-                        content:"\e6cd"
-                    }
-                    .el-icon-refresh-left:before {
-                        content:"\e6c7"
-                    }
-                    .el-icon-refresh-right:before {
-                        content:"\e6c8"
-                    }
-                    .el-icon-refresh:before {
-                        content:"\e6d0"
-                    }
-                    .el-icon-video-play:before {
-                        content:"\e7c0"
-                    }
-                    .el-icon-video-pause:before {
-                        content:"\e7c1"
-                    }
-                    .el-icon-d-arrow-right:before {
-                        content:"\e6dc"
-                    }
-                    .el-icon-d-arrow-left:before {
-                        content:"\e6dd"
-                    }
-                    .el-icon-arrow-up:before {
-                        content:"\e6e1"
-                    }
-                    .el-icon-arrow-down:before {
-                        content:"\e6df"
-                    }
-                    .el-icon-arrow-right:before {
-                        content:"\e6e0"
-                    }
-                    .el-icon-arrow-left:before {
-                        content:"\e6de"
-                    }
-                    .el-icon-top-right:before {
-                        content:"\e6e7"
-                    }
-                    .el-icon-top-left:before {
-                        content:"\e6e8"
-                    }
-                    .el-icon-top:before {
-                        content:"\e6e6"
-                    }
-                    .el-icon-bottom:before {
-                        content:"\e6eb"
-                    }
-                    .el-icon-right:before {
-                        content:"\e6e9"
-                    }
-                    .el-icon-back:before {
-                        content:"\e6ea"
-                    }
-                    .el-icon-bottom-right:before {
-                        content:"\e6ec"
-                    }
-                    .el-icon-bottom-left:before {
-                        content:"\e6ed"
-                    }
-                    .el-icon-caret-top:before {
-                        content:"\e78f"
-                    }
-                    .el-icon-caret-bottom:before {
-                        content:"\e790"
-                    }
-                    .el-icon-caret-right:before {
-                        content:"\e791"
-                    }
-                    .el-icon-caret-left:before {
-                        content:"\e792"
-                    }
-                    .el-icon-d-caret:before {
-                        content:"\e79a"
-                    }
-                    .el-icon-share:before {
-                        content:"\e793"
-                    }
-                    .el-icon-menu:before {
-                        content:"\e798"
-                    }
-                    .el-icon-s-grid:before {
-                        content:"\e7a6"
-                    }
-                    .el-icon-s-check:before {
-                        content:"\e7a7"
-                    }
-                    .el-icon-s-data:before {
-                        content:"\e7a8"
-                    }
-                    .el-icon-s-opportunity:before {
-                        content:"\e7aa"
-                    }
-                    .el-icon-s-custom:before {
-                        content:"\e7ab"
-                    }
-                    .el-icon-s-claim:before {
-                        content:"\e7ad"
-                    }
-                    .el-icon-s-finance:before {
-                        content:"\e7ae"
-                    }
-                    .el-icon-s-comment:before {
-                        content:"\e7af"
-                    }
-                    .el-icon-s-flag:before {
-                        content:"\e7b0"
-                    }
-                    .el-icon-s-marketing:before {
-                        content:"\e7b1"
-                    }
-                    .el-icon-s-shop:before {
-                        content:"\e7b4"
-                    }
-                    .el-icon-s-open:before {
-                        content:"\e7b5"
-                    }
-                    .el-icon-s-management:before {
-                        content:"\e7b6"
-                    }
-                    .el-icon-s-ticket:before {
-                        content:"\e7b7"
-                    }
-                    .el-icon-s-release:before {
-                        content:"\e7b8"
-                    }
-                    .el-icon-s-home:before {
-                        content:"\e7b9"
-                    }
-                    .el-icon-s-promotion:before {
-                        content:"\e7ba"
-                    }
-                    .el-icon-s-operation:before {
-                        content:"\e7bb"
-                    }
-                    .el-icon-s-unfold:before {
-                        content:"\e7bc"
-                    }
-                    .el-icon-s-fold:before {
-                        content:"\e7a9"
-                    }
-                    .el-icon-s-platform:before {
-                        content:"\e7bd"
-                    }
-                    .el-icon-s-order:before {
-                        content:"\e7be"
-                    }
-                    .el-icon-s-cooperation:before {
-                        content:"\e7bf"
-                    }
-                    .el-icon-bell:before {
-                        content:"\e725"
-                    }
-                    .el-icon-message-solid:before {
-                        content:"\e799"
-                    }
-                    .el-icon-video-camera:before {
-                        content:"\e772"
-                    }
-                    .el-icon-video-camera-solid:before {
-                        content:"\e796"
-                    }
-                    .el-icon-camera:before {
-                        content:"\e779"
-                    }
-                    .el-icon-camera-solid:before {
-                        content:"\e79b"
-                    }
-                    .el-icon-download:before {
-                        content:"\e77c"
-                    }
-                    .el-icon-upload2:before {
-                        content:"\e77b"
-                    }
-                    .el-icon-upload:before {
-                        content:"\e7c3"
-                    }
-                    .el-icon-picture-outline-round:before {
-                        content:"\e75f"
-                    }
-                    .el-icon-picture-outline:before {
-                        content:"\e75e"
-                    }
-                    .el-icon-picture:before {
-                        content:"\e79f"
-                    }
-                    .el-icon-close:before {
-                        content:"\e6db"
-                    }
-                    .el-icon-check:before {
-                        content:"\e6da"
-                    }
-                    .el-icon-plus:before {
-                        content:"\e6d9"
-                    }
-                    .el-icon-minus:before {
-                        content:"\e6d8"
-                    }
-                    .el-icon-help:before {
-                        content:"\e73d"
-                    }
-                    .el-icon-s-help:before {
-                        content:"\e7b3"
-                    }
-                    .el-icon-circle-close:before {
-                        content:"\e78d"
-                    }
-                    .el-icon-circle-check:before {
-                        content:"\e720"
-                    }
-                    .el-icon-circle-plus-outline:before {
-                        content:"\e723"
-                    }
-                    .el-icon-remove-outline:before {
-                        content:"\e722"
-                    }
-                    .el-icon-zoom-out:before {
-                        content:"\e776"
-                    }
-                    .el-icon-zoom-in:before {
-                        content:"\e777"
-                    }
-                    .el-icon-error:before {
-                        content:"\e79d"
-                    }
-                    .el-icon-success:before {
-                        content:"\e79c"
-                    }
-                    .el-icon-circle-plus:before {
-                        content:"\e7a0"
-                    }
-                    .el-icon-remove:before {
-                        content:"\e7a2"
-                    }
-                    .el-icon-info:before {
-                        content:"\e7a1"
-                    }
-                    .el-icon-question:before {
-                        content:"\e7a4"
-                    }
-                    .el-icon-warning-outline:before {
-                        content:"\e6c9"
-                    }
-                    .el-icon-warning:before {
-                        content:"\e7a3"
-                    }
-                    .el-icon-goods:before {
-                        content:"\e7c2"
-                    }
-                    .el-icon-s-goods:before {
-                        content:"\e7b2"
-                    }
-                    .el-icon-star-off:before {
-                        content:"\e717"
-                    }
-                    .el-icon-star-on:before {
-                        content:"\e797"
-                    }
-                    .el-icon-more-outline:before {
-                        content:"\e6cc"
-                    }
-                    .el-icon-more:before {
-                        content:"\e794"
-                    }
-                    .el-icon-phone-outline:before {
-                        content:"\e6cb"
-                    }
-                    .el-icon-phone:before {
-                        content:"\e795"
-                    }
-                    .el-icon-user:before {
-                        content:"\e6e3"
-                    }
-                    .el-icon-user-solid:before {
-                        content:"\e7a5"
-                    }
-                    .el-icon-setting:before {
-                        content:"\e6ca"
-                    }
-                    .el-icon-s-tools:before {
-                        content:"\e7ac"
-                    }
-                    .el-icon-delete:before {
-                        content:"\e6d7"
-                    }
-                    .el-icon-delete-solid:before {
-                        content:"\e7c9"
-                    }
-                    .el-icon-eleme:before {
-                        content:"\e7c7"
-                    }
-                    .el-icon-platform-eleme:before {
-                        content:"\e7ca"
-                    }
-                    .el-icon-loading {
-                        -webkit-animation:rotating 2s linear infinite;
-                        animation:rotating 2s linear infinite
-                    }
-                    .el-icon--right {
-                        margin-left:5px
-                    }
-                    .el-icon--left {
-                        margin-right:5px
-                    }
-                    @-webkit-keyframes rotating {
-                        0% {
-                        -webkit-transform:rotateZ(0);
-                        transform:rotateZ(0)
-                    }
-                    100% {
-                        -webkit-transform:rotateZ(360deg);
-                        transform:rotateZ(360deg)
-                    }
-                    }@keyframes rotating {
-                        0% {
-                        -webkit-transform:rotateZ(0);
-                        transform:rotateZ(0)
-                    }
-                    100% {
-                        -webkit-transform:rotateZ(360deg);
-                        transform:rotateZ(360deg)
-                    }
-                    }.el-pagination {
-                        white-space:nowrap;
-                        padding:2px 5px;
-                        color:#303133;
-                        font-weight:700
-                    }
-                    .el-pagination::after,.el-pagination::before {
-                        display:table;
-                        content:""
-                    }
-                    .el-pagination::after {
-                        clear:both
-                    }
-                    .el-pagination button,.el-pagination span:not([class*=suffix]) {
-                        display:inline-block;
-                        font-size:13px;
-                        min-width:35.5px;
-                        height:28px;
-                        line-height:28px;
-                        vertical-align:top;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-pagination .el-input__inner {
-                        text-align:center;
-                        -moz-appearance:textfield;
-                        line-height:normal
-                    }
-                    .el-pagination .el-input__suffix {
-                        right:0;
-                        -webkit-transform:scale(.8);
-                        transform:scale(.8)
-                    }
-                    .el-pagination .el-select .el-input {
-                        width:100px;
-                        margin:0 5px
-                    }
-                    .el-pagination .el-select .el-input .el-input__inner {
-                        padding-right:25px;
-                        border-radius:3px
-                    }
-                    .el-pagination button {
-                        border:none;
-                        padding:0 6px;
-                        background:0 0
-                    }
-                    .el-pagination button:focus {
-                        outline:0
-                    }
-                    .el-pagination button:hover {
-                        color:#409eff
-                    }
-                    .el-pagination button:disabled {
-                        color:#c0c4cc;
-                        background-color:#fff;
-                        cursor:not-allowed
-                    }
-                    .el-pagination .btn-next,.el-pagination .btn-prev {
-                        background:center center no-repeat #fff;
-                        background-size:16px;
-                        cursor:pointer;
-                        margin:0;
-                        color:#303133
-                    }
-                    .el-pagination .btn-next .el-icon,.el-pagination .btn-prev .el-icon {
-                        display:block;
-                        font-size:12px;
-                        font-weight:700
-                    }
-                    .el-pagination .btn-prev {
-                        padding-right:12px
-                    }
-                    .el-pagination .btn-next {
-                        padding-left:12px
-                    }
-                    .el-pagination .el-pager li.disabled {
-                        color:#c0c4cc;
-                        cursor:not-allowed
-                    }
-                    .el-pager li,.el-pager li.btn-quicknext:hover,.el-pager li.btn-quickprev:hover {
-                        cursor:pointer
-                    }
-                    .el-pagination--small .btn-next,.el-pagination--small .btn-prev,.el-pagination--small .el-pager li,.el-pagination--small .el-pager li.btn-quicknext,.el-pagination--small .el-pager li.btn-quickprev,.el-pagination--small .el-pager li:last-child {
-                        border-color:transparent;
-                        font-size:12px;
-                        line-height:22px;
-                        height:22px;
-                        min-width:22px
-                    }
-                    .el-pagination--small .arrow.disabled {
-                        visibility:hidden
-                    }
-                    .el-pagination--small .more::before,.el-pagination--small li.more::before {
-                        line-height:24px
-                    }
-                    .el-pagination--small button,.el-pagination--small span:not([class*=suffix]) {
-                        height:22px;
-                        line-height:22px
-                    }
-                    .el-pagination--small .el-pagination__editor,.el-pagination--small .el-pagination__editor.el-input .el-input__inner {
-                        height:22px
-                    }
-                    .el-pagination__sizes {
-                        margin:0 10px 0 0;
-                        font-weight:400;
-                        color:#606266
-                    }
-                    .el-pagination__sizes .el-input .el-input__inner {
-                        font-size:13px;
-                        padding-left:8px
-                    }
-                    .el-pagination__sizes .el-input .el-input__inner:hover {
-                        border-color:#409eff
-                    }
-                    .el-pagination__total {
-                        margin-right:10px;
-                        font-weight:400;
-                        color:#606266
-                    }
-                    .el-pagination__jump {
-                        margin-left:24px;
-                        font-weight:400;
-                        color:#606266
-                    }
-                    .el-pagination__jump .el-input__inner {
-                        padding:0 3px
-                    }
-                    .el-pagination__rightwrapper {
-                        float:right
-                    }
-                    .el-pagination__editor {
-                        line-height:18px;
-                        padding:0 2px;
-                        height:28px;
-                        text-align:center;
-                        margin:0 2px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        border-radius:3px
-                    }
-                    .el-pager,.el-pagination.is-background .btn-next,.el-pagination.is-background .btn-prev {
-                        padding:0
-                    }
-                    .el-dialog,.el-pager li {
-                        -webkit-box-sizing:border-box
-                    }
-                    .el-pagination__editor.el-input {
-                        width:50px
-                    }
-                    .el-pagination__editor.el-input .el-input__inner {
-                        height:28px
-                    }
-                    .el-pagination__editor .el-input__inner::-webkit-inner-spin-button,.el-pagination__editor .el-input__inner::-webkit-outer-spin-button {
-                        -webkit-appearance:none;
-                        margin:0
-                    }
-                    .el-pagination.is-background .btn-next,.el-pagination.is-background .btn-prev,.el-pagination.is-background .el-pager li {
-                        margin:0 5px;
-                        background-color:#f4f4f5;
-                        color:#606266;
-                        min-width:30px;
-                        border-radius:2px
-                    }
-                    .el-pagination.is-background .btn-next.disabled,.el-pagination.is-background .btn-next:disabled,.el-pagination.is-background .btn-prev.disabled,.el-pagination.is-background .btn-prev:disabled,.el-pagination.is-background .el-pager li.disabled {
-                        color:#c0c4cc
-                    }
-                    .el-pagination.is-background .el-pager li:not(.disabled):hover {
-                        color:#409eff
-                    }
-                    .el-pagination.is-background .el-pager li:not(.disabled).active {
-                        background-color:#409eff;
-                        color:#fff
-                    }
-                    .el-pagination.is-background.el-pagination--small .btn-next,.el-pagination.is-background.el-pagination--small .btn-prev,.el-pagination.is-background.el-pagination--small .el-pager li {
-                        margin:0 3px;
-                        min-width:22px
-                    }
-                    .el-pager,.el-pager li {
-                        vertical-align:top;
-                        margin:0;
-                        display:inline-block
-                    }
-                    .el-pager {
-                        -webkit-user-select:none;
-                        -moz-user-select:none;
-                        -ms-user-select:none;
-                        user-select:none;
-                        list-style:none;
-                        font-size:0
-                    }
-                    .el-pager .more::before {
-                        line-height:30px
-                    }
-                    .el-pager li {
-                        padding:0 4px;
-                        background:#fff;
-                        font-size:13px;
-                        min-width:35.5px;
-                        height:28px;
-                        line-height:28px;
-                        box-sizing:border-box;
-                        text-align:center
-                    }
-                    .el-pager li.btn-quicknext,.el-pager li.btn-quickprev {
-                        line-height:28px;
-                        color:#303133
-                    }
-                    .el-pager li.btn-quicknext.disabled,.el-pager li.btn-quickprev.disabled {
-                        color:#c0c4cc
-                    }
-                    .el-pager li.active+li {
-                        border-left:0
-                    }
-                    .el-pager li:hover {
-                        color:#409eff
-                    }
-                    .el-pager li.active {
-                        color:#409eff;
-                        cursor:default
-                    }
-                    @-webkit-keyframes v-modal-in {
-                        0% {
-                        opacity:0
-                    }
-                    }@-webkit-keyframes v-modal-out {
-                        100% {
-                        opacity:0
-                    }
-                    }.el-dialog {
-                        position:relative;
-                        margin:0 auto 50px;
-                        background:#fff;
-                        border-radius:2px;
-                        -webkit-box-shadow:0 1px 3px rgba(0,0,0,.3);
-                        box-shadow:0 1px 3px rgba(0,0,0,.3);
-                        box-sizing:border-box;
-                        width:50%
-                    }
-                    .el-dialog.is-fullscreen {
-                        width:100%;
-                        margin-top:0;
-                        margin-bottom:0;
-                        height:100%;
-                        overflow:auto
-                    }
-                    .el-dialog__wrapper {
-                        position:fixed;
-                        top:0;
-                        right:0;
-                        bottom:0;
-                        left:0;
-                        overflow:auto;
-                        margin:0
-                    }
-                    .el-dialog__header {
-                        padding:20px 20px 10px
-                    }
-                    .el-dialog__headerbtn {
-                        position:absolute;
-                        top:20px;
-                        right:20px;
-                        padding:0;
-                        background:0 0;
-                        border:none;
-                        outline:0;
-                        cursor:pointer;
-                        font-size:16px
-                    }
-                    .el-dialog__headerbtn .el-dialog__close {
-                        color:#909399
-                    }
-                    .el-dialog__headerbtn:focus .el-dialog__close,.el-dialog__headerbtn:hover .el-dialog__close {
-                        color:#409eff
-                    }
-                    .el-dialog__title {
-                        line-height:24px;
-                        font-size:18px;
-                        color:#303133
-                    }
-                    .el-dialog__body {
-                        padding:30px 20px;
-                        color:#606266;
-                        font-size:14px;
-                        word-break:break-all
-                    }
-                    .el-dialog__footer {
-                        padding:10px 20px 20px;
-                        text-align:right;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-dialog--center {
-                        text-align:center
-                    }
-                    .el-dialog--center .el-dialog__body {
-                        text-align:initial;
-                        padding:25px 25px 30px
-                    }
-                    .el-dialog--center .el-dialog__footer {
-                        text-align:inherit
-                    }
-                    .dialog-fade-enter-active {
-                        -webkit-animation:dialog-fade-in .3s;
-                        animation:dialog-fade-in .3s
-                    }
-                    .dialog-fade-leave-active {
-                        -webkit-animation:dialog-fade-out .3s;
-                        animation:dialog-fade-out .3s
-                    }
-                    @-webkit-keyframes dialog-fade-in {
-                        0% {
-                        -webkit-transform:translate3d(0,-20px,0);
-                        transform:translate3d(0,-20px,0);
-                        opacity:0
-                    }
-                    100% {
-                        -webkit-transform:translate3d(0,0,0);
-                        transform:translate3d(0,0,0);
-                        opacity:1
-                    }
-                    }@keyframes dialog-fade-in {
-                        0% {
-                        -webkit-transform:translate3d(0,-20px,0);
-                        transform:translate3d(0,-20px,0);
-                        opacity:0
-                    }
-                    100% {
-                        -webkit-transform:translate3d(0,0,0);
-                        transform:translate3d(0,0,0);
-                        opacity:1
-                    }
-                    }@-webkit-keyframes dialog-fade-out {
-                        0% {
-                        -webkit-transform:translate3d(0,0,0);
-                        transform:translate3d(0,0,0);
-                        opacity:1
-                    }
-                    100% {
-                        -webkit-transform:translate3d(0,-20px,0);
-                        transform:translate3d(0,-20px,0);
-                        opacity:0
-                    }
-                    }@keyframes dialog-fade-out {
-                        0% {
-                        -webkit-transform:translate3d(0,0,0);
-                        transform:translate3d(0,0,0);
-                        opacity:1
-                    }
-                    100% {
-                        -webkit-transform:translate3d(0,-20px,0);
-                        transform:translate3d(0,-20px,0);
-                        opacity:0
-                    }
-                    }.el-autocomplete {
-                        position:relative;
-                        display:inline-block
-                    }
-                    .el-autocomplete-suggestion {
-                        margin:5px 0;
-                        -webkit-box-shadow:0 2px 12px 0 rgba(0,0,0,.1);
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1);
-                        border-radius:4px;
-                        border:1px solid #e4e7ed;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        background-color:#fff
-                    }
-                    .el-autocomplete-suggestion__wrap {
-                        max-height:280px;
-                        padding:10px 0;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-autocomplete-suggestion__list {
-                        margin:0;
-                        padding:0
-                    }
-                    .el-autocomplete-suggestion li {
-                        padding:0 20px;
-                        margin:0;
-                        line-height:34px;
-                        cursor:pointer;
-                        color:#606266;
-                        font-size:14px;
-                        list-style:none;
-                        white-space:nowrap;
-                        overflow:hidden;
-                        text-overflow:ellipsis
-                    }
-                    .el-autocomplete-suggestion li.highlighted,.el-autocomplete-suggestion li:hover {
-                        background-color:#f5f7fa
-                    }
-                    .el-autocomplete-suggestion li.divider {
-                        margin-top:6px;
-                        border-top:1px solid #000
-                    }
-                    .el-autocomplete-suggestion li.divider:last-child {
-                        margin-bottom:-6px
-                    }
-                    .el-autocomplete-suggestion.is-loading li {
-                        text-align:center;
-                        height:100px;
-                        line-height:100px;
-                        font-size:20px;
-                        color:#999
-                    }
-                    .el-autocomplete-suggestion.is-loading li::after {
-                        display:inline-block;
-                        content:"";
-                        height:100%;
-                        vertical-align:middle
-                    }
-                    .el-autocomplete-suggestion.is-loading li:hover {
-                        background-color:#fff
-                    }
-                    .el-autocomplete-suggestion.is-loading .el-icon-loading {
-                        vertical-align:middle
-                    }
-                    .el-dropdown {
-                        display:inline-block;
-                        position:relative;
-                        color:#606266;
-                        font-size:14px
-                    }
-                    .el-dropdown .el-button-group {
-                        display:block
-                    }
-                    .el-dropdown .el-button-group .el-button {
-                        float:none
-                    }
-                    .el-dropdown .el-dropdown__caret-button {
-                        padding-left:5px;
-                        padding-right:5px;
-                        position:relative;
-                        border-left:none
-                    }
-                    .el-dropdown .el-dropdown__caret-button::before {
-                        content:'';
-                        position:absolute;
-                        display:block;
-                        width:1px;
-                        top:5px;
-                        bottom:5px;
-                        left:0;
-                        background:rgba(255,255,255,.5)
-                    }
-                    .el-dropdown .el-dropdown__caret-button.el-button--default::before {
-                        background:rgba(220,223,230,.5)
-                    }
-                    .el-dropdown .el-dropdown__caret-button:hover:not(.is-disabled)::before {
-                        top:0;
-                        bottom:0
-                    }
-                    .el-dropdown .el-dropdown__caret-button .el-dropdown__icon {
-                        padding-left:0
-                    }
-                    .el-dropdown__icon {
-                        font-size:12px;
-                        margin:0 3px
-                    }
-                    .el-dropdown .el-dropdown-selfdefine:focus:active,.el-dropdown .el-dropdown-selfdefine:focus:not(.focusing) {
-                        outline-width:0
-                    }
-                    .el-dropdown [disabled] {
-                        cursor:not-allowed;
-                        color:#bbb
-                    }
-                    .el-dropdown-menu {
-                        position:absolute;
-                        top:0;
-                        left:0;
-                        z-index:10;
-                        padding:10px 0;
-                        margin:5px 0;
-                        background-color:#fff;
-                        border:1px solid #ebeef5;
-                        border-radius:4px;
-                        -webkit-box-shadow:0 2px 12px 0 rgba(0,0,0,.1);
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1)
-                    }
-                    .el-dropdown-menu__item,.el-menu-item {
-                        font-size:14px;
-                        padding:0 20px;
-                        cursor:pointer
-                    }
-                    .el-dropdown-menu__item {
-                        list-style:none;
-                        line-height:36px;
-                        margin:0;
-                        color:#606266;
-                        outline:0
-                    }
-                    .el-dropdown-menu__item:focus,.el-dropdown-menu__item:not(.is-disabled):hover {
-                        background-color:#ecf5ff;
-                        color:#66b1ff
-                    }
-                    .el-dropdown-menu__item i {
-                        margin-right:5px
-                    }
-                    .el-dropdown-menu__item--divided {
-                        position:relative;
-                        margin-top:6px;
-                        border-top:1px solid #ebeef5
-                    }
-                    .el-dropdown-menu__item--divided:before {
-                        content:'';
-                        height:6px;
-                        display:block;
-                        margin:0 -20px;
-                        background-color:#fff
-                    }
-                    .el-dropdown-menu__item.is-disabled {
-                        cursor:default;
-                        color:#bbb;
-                        pointer-events:none
-                    }
-                    .el-dropdown-menu--medium {
-                        padding:6px 0
-                    }
-                    .el-dropdown-menu--medium .el-dropdown-menu__item {
-                        line-height:30px;
-                        padding:0 17px;
-                        font-size:14px
-                    }
-                    .el-dropdown-menu--medium .el-dropdown-menu__item.el-dropdown-menu__item--divided {
-                        margin-top:6px
-                    }
-                    .el-dropdown-menu--medium .el-dropdown-menu__item.el-dropdown-menu__item--divided:before {
-                        height:6px;
-                        margin:0 -17px
-                    }
-                    .el-dropdown-menu--small {
-                        padding:6px 0
-                    }
-                    .el-dropdown-menu--small .el-dropdown-menu__item {
-                        line-height:27px;
-                        padding:0 15px;
-                        font-size:13px
-                    }
-                    .el-dropdown-menu--small .el-dropdown-menu__item.el-dropdown-menu__item--divided {
-                        margin-top:4px
-                    }
-                    .el-dropdown-menu--small .el-dropdown-menu__item.el-dropdown-menu__item--divided:before {
-                        height:4px;
-                        margin:0 -15px
-                    }
-                    .el-dropdown-menu--mini {
-                        padding:3px 0
-                    }
-                    .el-dropdown-menu--mini .el-dropdown-menu__item {
-                        line-height:24px;
-                        padding:0 10px;
-                        font-size:12px
-                    }
-                    .el-dropdown-menu--mini .el-dropdown-menu__item.el-dropdown-menu__item--divided {
-                        margin-top:3px
-                    }
-                    .el-dropdown-menu--mini .el-dropdown-menu__item.el-dropdown-menu__item--divided:before {
-                        height:3px;
-                        margin:0 -10px
-                    }
-                    .el-menu {
-                        border-right:solid 1px #e6e6e6;
-                        list-style:none;
-                        position:relative;
-                        margin:0;
-                        padding-left:0;
-                        background-color:#fff
-                    }
-                    .el-menu--horizontal>.el-menu-item:not(.is-disabled):focus,.el-menu--horizontal>.el-menu-item:not(.is-disabled):hover,.el-menu--horizontal>.el-submenu .el-submenu__title:hover {
-                        background-color:#fff
-                    }
-                    .el-menu::after,.el-menu::before {
-                        display:table;
-                        content:""
-                    }
-                    .el-breadcrumb__item:last-child .el-breadcrumb__separator,.el-menu--collapse>.el-menu-item .el-submenu__icon-arrow,.el-menu--collapse>.el-submenu>.el-submenu__title .el-submenu__icon-arrow {
-                        display:none
-                    }
-                    .el-menu::after {
-                        clear:both
-                    }
-                    .el-menu.el-menu--horizontal {
-                        border-bottom:solid 1px #e6e6e6
-                    }
-                    .el-menu--horizontal {
-                        border-right:none
-                    }
-                    .el-menu--horizontal>.el-menu-item {
-                        float:left;
-                        height:60px;
-                        line-height:60px;
-                        margin:0;
-                        border-bottom:2px solid transparent;
-                        color:#909399
-                    }
-                    .el-menu--horizontal>.el-menu-item a,.el-menu--horizontal>.el-menu-item a:hover {
-                        color:inherit
-                    }
-                    .el-menu--horizontal>.el-submenu {
-                        float:left
-                    }
-                    .el-menu--horizontal>.el-submenu:focus,.el-menu--horizontal>.el-submenu:hover {
-                        outline:0
-                    }
-                    .el-menu--horizontal>.el-submenu:focus .el-submenu__title,.el-menu--horizontal>.el-submenu:hover .el-submenu__title {
-                        color:#303133
-                    }
-                    .el-menu--horizontal>.el-submenu.is-active .el-submenu__title {
-                        border-bottom:2px solid #409eff;
-                        color:#303133
-                    }
-                    .el-menu--horizontal>.el-submenu .el-submenu__title {
-                        height:60px;
-                        line-height:60px;
-                        border-bottom:2px solid transparent;
-                        color:#909399
-                    }
-                    .el-menu--horizontal>.el-submenu .el-submenu__icon-arrow {
-                        position:static;
-                        vertical-align:middle;
-                        margin-left:8px;
-                        margin-top:-3px
-                    }
-                    .el-menu--collapse .el-submenu,.el-menu-item {
-                        position:relative
-                    }
-                    .el-menu--horizontal .el-menu .el-menu-item,.el-menu--horizontal .el-menu .el-submenu__title {
-                        background-color:#fff;
-                        float:none;
-                        height:36px;
-                        line-height:36px;
-                        padding:0 10px;
-                        color:#909399
-                    }
-                    .el-menu--horizontal .el-menu .el-menu-item.is-active,.el-menu--horizontal .el-menu .el-submenu.is-active>.el-submenu__title {
-                        color:#303133
-                    }
-                    .el-menu--horizontal .el-menu-item:not(.is-disabled):focus,.el-menu--horizontal .el-menu-item:not(.is-disabled):hover {
-                        outline:0;
-                        color:#303133
-                    }
-                    .el-menu--horizontal>.el-menu-item.is-active {
-                        border-bottom:2px solid #409eff;
-                        color:#303133
-                    }
-                    .el-menu--collapse {
-                        width:64px
-                    }
-                    .el-menu--collapse>.el-menu-item [class^=el-icon-],.el-menu--collapse>.el-submenu>.el-submenu__title [class^=el-icon-] {
-                        margin:0;
-                        vertical-align:middle;
-                        width:24px;
-                        text-align:center
-                    }
-                    .el-menu--collapse>.el-menu-item span,.el-menu--collapse>.el-submenu>.el-submenu__title span {
-                        height:0;
-                        width:0;
-                        overflow:hidden;
-                        visibility:hidden;
-                        display:inline-block
-                    }
-                    .el-menu-item,.el-submenu__title {
-                        height:56px;
-                        line-height:56px;
-                        list-style:none
-                    }
-                    .el-menu--collapse>.el-menu-item.is-active i {
-                        color:inherit
-                    }
-                    .el-menu--collapse .el-menu .el-submenu {
-                        min-width:200px
-                    }
-                    .el-menu--collapse .el-submenu .el-menu {
-                        position:absolute;
-                        margin-left:5px;
-                        top:0;
-                        left:100%;
-                        z-index:10;
-                        border:1px solid #e4e7ed;
-                        border-radius:2px;
-                        -webkit-box-shadow:0 2px 12px 0 rgba(0,0,0,.1);
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1)
-                    }
-                    .el-menu--collapse .el-submenu.is-opened>.el-submenu__title .el-submenu__icon-arrow {
-                        -webkit-transform:none;
-                        transform:none
-                    }
-                    .el-menu--popup {
-                        z-index:100;
-                        min-width:200px;
-                        border:none;
-                        padding:5px 0;
-                        border-radius:2px;
-                        -webkit-box-shadow:0 2px 12px 0 rgba(0,0,0,.1);
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1)
-                    }
-                    .el-menu--popup-bottom-start {
-                        margin-top:5px
-                    }
-                    .el-menu--popup-right-start {
-                        margin-left:5px;
-                        margin-right:5px
-                    }
-                    .el-menu-item {
-                        color:#303133;
-                        -webkit-transition:border-color .3s,background-color .3s,color .3s;
-                        transition:border-color .3s,background-color .3s,color .3s;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        white-space:nowrap
-                    }
-                    .el-radio-button__inner,.el-submenu__title {
-                        -webkit-box-sizing:border-box;
-                        position:relative;
-                        white-space:nowrap
-                    }
-                    .el-menu-item * {
-                        vertical-align:middle
-                    }
-                    .el-menu-item i {
-                        color:#909399
-                    }
-                    .el-menu-item:focus,.el-menu-item:hover {
-                        outline:0;
-                        background-color:#ecf5ff
-                    }
-                    .el-menu-item.is-disabled {
-                        opacity:.25;
-                        cursor:not-allowed;
-                        background:0 0!important
-                    }
-                    .el-menu-item [class^=el-icon-] {
-                        margin-right:5px;
-                        width:24px;
-                        text-align:center;
-                        font-size:18px;
-                        vertical-align:middle
-                    }
-                    .el-menu-item.is-active {
-                        color:#409eff
-                    }
-                    .el-menu-item.is-active i {
-                        color:inherit
-                    }
-                    .el-submenu {
-                        list-style:none;
-                        margin:0;
-                        padding-left:0
-                    }
-                    .el-submenu__title {
-                        font-size:14px;
-                        color:#303133;
-                        padding:0 20px;
-                        cursor:pointer;
-                        -webkit-transition:border-color .3s,background-color .3s,color .3s;
-                        transition:border-color .3s,background-color .3s,color .3s;
-                        box-sizing:border-box
-                    }
-                    .el-submenu__title * {
-                        vertical-align:middle
-                    }
-                    .el-submenu__title i {
-                        color:#909399
-                    }
-                    .el-submenu__title:focus,.el-submenu__title:hover {
-                        outline:0;
-                        background-color:#ecf5ff
-                    }
-                    .el-submenu__title.is-disabled {
-                        opacity:.25;
-                        cursor:not-allowed;
-                        background:0 0!important
-                    }
-                    .el-submenu__title:hover {
-                        background-color:#ecf5ff
-                    }
-                    .el-submenu .el-menu {
-                        border:none
-                    }
-                    .el-submenu .el-menu-item {
-                        height:50px;
-                        line-height:50px;
-                        padding:0 45px;
-                        min-width:200px
-                    }
-                    .el-submenu__icon-arrow {
-                        position:absolute;
-                        top:50%;
-                        right:20px;
-                        margin-top:-7px;
-                        -webkit-transition:-webkit-transform .3s;
-                        transition:-webkit-transform .3s;
-                        transition:transform .3s;
-                        transition:transform .3s,-webkit-transform .3s;
-                        font-size:12px
-                    }
-                    .el-submenu.is-active .el-submenu__title {
-                        border-bottom-color:#409eff
-                    }
-                    .el-submenu.is-opened>.el-submenu__title .el-submenu__icon-arrow {
-                        -webkit-transform:rotateZ(180deg);
-                        transform:rotateZ(180deg)
-                    }
-                    .el-submenu.is-disabled .el-menu-item,.el-submenu.is-disabled .el-submenu__title {
-                        opacity:.25;
-                        cursor:not-allowed;
-                        background:0 0!important
-                    }
-                    .el-submenu [class^=el-icon-] {
-                        vertical-align:middle;
-                        margin-right:5px;
-                        width:24px;
-                        text-align:center;
-                        font-size:18px
-                    }
-                    .el-menu-item-group>ul {
-                        padding:0
-                    }
-                    .el-menu-item-group__title {
-                        padding:7px 0 7px 20px;
-                        line-height:normal;
-                        font-size:12px;
-                        color:#909399
-                    }
-                    .el-radio-button__inner,.el-radio-group {
-                        display:inline-block;
-                        line-height:1;
-                        vertical-align:middle
-                    }
-                    .horizontal-collapse-transition .el-submenu__title .el-submenu__icon-arrow {
-                        -webkit-transition:.2s;
-                        transition:.2s;
-                        opacity:0
-                    }
-                    .el-radio-group {
-                        font-size:0
-                    }
-                    .el-radio-button {
-                        position:relative;
-                        display:inline-block;
-                        outline:0
-                    }
-                    .el-radio-button__inner {
-                        background:#fff;
-                        border:1px solid #dcdfe6;
-                        font-weight:500;
-                        border-left:0;
-                        color:#606266;
-                        -webkit-appearance:none;
-                        text-align:center;
-                        box-sizing:border-box;
-                        outline:0;
-                        margin:0;
-                        cursor:pointer;
-                        -webkit-transition:all .3s cubic-bezier(.645,.045,.355,1);
-                        transition:all .3s cubic-bezier(.645,.045,.355,1);
-                        padding:12px 20px;
-                        font-size:14px;
-                        border-radius:0
-                    }
-                    .el-radio-button__inner.is-round {
-                        padding:12px 20px
-                    }
-                    .el-radio-button__inner:hover {
-                        color:#409eff
-                    }
-                    .el-radio-button__inner [class*=el-icon-] {
-                        line-height:.9
-                    }
-                    .el-radio-button__inner [class*=el-icon-]+span {
-                        margin-left:5px
-                    }
-                    .el-radio-button:first-child .el-radio-button__inner {
-                        border-left:1px solid #dcdfe6;
-                        border-radius:4px 0 0 4px;
-                        -webkit-box-shadow:none!important;
-                        box-shadow:none!important
-                    }
-                    .el-radio-button__orig-radio {
-                        opacity:0;
-                        outline:0;
-                        position:absolute;
-                        z-index:-1
-                    }
-                    .el-radio-button__orig-radio:checked+.el-radio-button__inner {
-                        color:#fff;
-                        background-color:#409eff;
-                        border-color:#409eff;
-                        -webkit-box-shadow:-1px 0 0 0 #409eff;
-                        box-shadow:-1px 0 0 0 #409eff
-                    }
-                    .el-radio-button__orig-radio:disabled+.el-radio-button__inner {
-                        color:#c0c4cc;
-                        cursor:not-allowed;
-                        background-image:none;
-                        background-color:#fff;
-                        border-color:#ebeef5;
-                        -webkit-box-shadow:none;
-                        box-shadow:none
-                    }
-                    .el-radio-button__orig-radio:disabled:checked+.el-radio-button__inner {
-                        background-color:#f2f6fc
-                    }
-                    .el-radio-button:last-child .el-radio-button__inner {
-                        border-radius:0 4px 4px 0
-                    }
-                    .el-radio-button:first-child:last-child .el-radio-button__inner {
-                        border-radius:4px
-                    }
-                    .el-radio-button--medium .el-radio-button__inner {
-                        padding:10px 20px;
-                        font-size:14px;
-                        border-radius:0
-                    }
-                    .el-radio-button--medium .el-radio-button__inner.is-round {
-                        padding:10px 20px
-                    }
-                    .el-radio-button--small .el-radio-button__inner {
-                        padding:9px 15px;
-                        font-size:12px;
-                        border-radius:0
-                    }
-                    .el-radio-button--small .el-radio-button__inner.is-round {
-                        padding:9px 15px
-                    }
-                    .el-radio-button--mini .el-radio-button__inner {
-                        padding:7px 15px;
-                        font-size:12px;
-                        border-radius:0
-                    }
-                    .el-radio-button--mini .el-radio-button__inner.is-round {
-                        padding:7px 15px
-                    }
-                    .el-radio-button:focus:not(.is-focus):not(:active):not(.is-disabled) {
-                        -webkit-box-shadow:0 0 2px 2px #409eff;
-                        box-shadow:0 0 2px 2px #409eff
-                    }
-                    .el-picker-panel,.el-popover,.el-select-dropdown,.el-table-filter,.el-time-panel {
-                        -webkit-box-shadow:0 2px 12px 0 rgba(0,0,0,.1)
-                    }
-                    .el-switch {
-                        display:-webkit-inline-box;
-                        display:-ms-inline-flexbox;
-                        display:inline-flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        position:relative;
-                        font-size:14px;
-                        line-height:20px;
-                        height:20px;
-                        vertical-align:middle
-                    }
-                    .el-switch__core,.el-switch__label {
-                        display:inline-block;
-                        cursor:pointer
-                    }
-                    .el-switch.is-disabled .el-switch__core,.el-switch.is-disabled .el-switch__label {
-                        cursor:not-allowed
-                    }
-                    .el-switch__label {
-                        -webkit-transition:.2s;
-                        transition:.2s;
-                        height:20px;
-                        font-size:14px;
-                        font-weight:500;
-                        vertical-align:middle;
-                        color:#303133
-                    }
-                    .el-switch__label.is-active {
-                        color:#409eff
-                    }
-                    .el-switch__label--left {
-                        margin-right:10px
-                    }
-                    .el-switch__label--right {
-                        margin-left:10px
-                    }
-                    .el-switch__label * {
-                        line-height:1;
-                        font-size:14px;
-                        display:inline-block
-                    }
-                    .el-switch__input {
-                        position:absolute;
-                        width:0;
-                        height:0;
-                        opacity:0;
-                        margin:0
-                    }
-                    .el-switch__core {
-                        margin:0;
-                        position:relative;
-                        width:40px;
-                        height:20px;
-                        border:1px solid #dcdfe6;
-                        outline:0;
-                        border-radius:10px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        background:#dcdfe6;
-                        -webkit-transition:border-color .3s,background-color .3s;
-                        transition:border-color .3s,background-color .3s;
-                        vertical-align:middle
-                    }
-                    .el-input__prefix,.el-input__suffix {
-                        -webkit-transition:all .3s;
-                        color:#c0c4cc
-                    }
-                    .el-switch__core:after {
-                        content:"";
-                        position:absolute;
-                        top:1px;
-                        left:1px;
-                        border-radius:100%;
-                        -webkit-transition:all .3s;
-                        transition:all .3s;
-                        width:16px;
-                        height:16px;
-                        background-color:#fff
-                    }
-                    .el-switch.is-checked .el-switch__core {
-                        border-color:#409eff;
-                        background-color:#409eff
-                    }
-                    .el-switch.is-checked .el-switch__core::after {
-                        left:100%;
-                        margin-left:-17px
-                    }
-                    .el-switch.is-disabled {
-                        opacity:.6
-                    }
-                    .el-switch--wide .el-switch__label.el-switch__label--left span {
-                        left:10px
-                    }
-                    .el-switch--wide .el-switch__label.el-switch__label--right span {
-                        right:10px
-                    }
-                    .el-switch .label-fade-enter,.el-switch .label-fade-leave-active {
-                        opacity:0
-                    }
-                    .el-select-dropdown {
-                        position:absolute;
-                        z-index:1001;
-                        border:1px solid #e4e7ed;
-                        border-radius:4px;
-                        background-color:#fff;
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1);
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        margin:5px 0
-                    }
-                    .el-select-dropdown.is-multiple .el-select-dropdown__item {
-                        padding-right:40px
-                    }
-                    .el-select-dropdown.is-multiple .el-select-dropdown__item.selected {
-                        color:#409eff;
-                        background-color:#fff
-                    }
-                    .el-select-dropdown.is-multiple .el-select-dropdown__item.selected.hover {
-                        background-color:#f5f7fa
-                    }
-                    .el-select-dropdown.is-multiple .el-select-dropdown__item.selected::after {
-                        position:absolute;
-                        right:20px;
-                        font-family:element-icons;
-                        content:"\e6da";
-                        font-size:12px;
-                        font-weight:700;
-                        -webkit-font-smoothing:antialiased;
-                        -moz-osx-font-smoothing:grayscale
-                    }
-                    .el-select-dropdown .el-scrollbar.is-empty .el-select-dropdown__list {
-                        padding:0
-                    }
-                    .el-select-dropdown__empty {
-                        padding:10px 0;
-                        margin:0;
-                        text-align:center;
-                        color:#999;
-                        font-size:14px
-                    }
-                    .el-select-dropdown__wrap {
-                        max-height:274px
-                    }
-                    .el-select-dropdown__list {
-                        list-style:none;
-                        padding:6px 0;
-                        margin:0;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-select-dropdown__item {
-                        font-size:14px;
-                        padding:0 20px;
-                        position:relative;
-                        white-space:nowrap;
-                        overflow:hidden;
-                        text-overflow:ellipsis;
-                        color:#606266;
-                        height:34px;
-                        line-height:34px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        cursor:pointer
-                    }
-                    .el-select-dropdown__item.is-disabled {
-                        color:#c0c4cc;
-                        cursor:not-allowed
-                    }
-                    .el-select-dropdown__item.is-disabled:hover {
-                        background-color:#fff
-                    }
-                    .el-select-dropdown__item.hover,.el-select-dropdown__item:hover {
-                        background-color:#f5f7fa
-                    }
-                    .el-select-dropdown__item.selected {
-                        color:#409eff;
-                        font-weight:700
-                    }
-                    .el-select-group {
-                        margin:0;
-                        padding:0
-                    }
-                    .el-select-group__wrap {
-                        position:relative;
-                        list-style:none;
-                        margin:0;
-                        padding:0
-                    }
-                    .el-select-group__wrap:not(:last-of-type) {
-                        padding-bottom:24px
-                    }
-                    .el-select-group__wrap:not(:last-of-type)::after {
-                        content:'';
-                        position:absolute;
-                        display:block;
-                        left:20px;
-                        right:20px;
-                        bottom:12px;
-                        height:1px;
-                        background:#e4e7ed
-                    }
-                    .el-select-group__title {
-                        padding-left:20px;
-                        font-size:12px;
-                        color:#909399;
-                        line-height:30px
-                    }
-                    .el-select-group .el-select-dropdown__item {
-                        padding-left:20px
-                    }
-                    .el-select {
-                        display:inline-block;
-                        position:relative
-                    }
-                    .el-select .el-select__tags>span {
-                        display:contents
-                    }
-                    .el-select:hover .el-input__inner {
-                        border-color:#c0c4cc
-                    }
-                    .el-select .el-input__inner {
-                        cursor:pointer;
-                        padding-right:35px
-                    }
-                    .el-select .el-input__inner:focus {
-                        border-color:#409eff
-                    }
-                    .el-select .el-input .el-select__caret {
-                        color:#c0c4cc;
-                        font-size:14px;
-                        -webkit-transition:-webkit-transform .3s;
-                        transition:-webkit-transform .3s;
-                        transition:transform .3s;
-                        transition:transform .3s,-webkit-transform .3s;
-                        -webkit-transform:rotateZ(180deg);
-                        transform:rotateZ(180deg);
-                        cursor:pointer
-                    }
-                    .el-select .el-input .el-select__caret.is-reverse {
-                        -webkit-transform:rotateZ(0);
-                        transform:rotateZ(0)
-                    }
-                    .el-select .el-input .el-select__caret.is-show-close {
-                        font-size:14px;
-                        text-align:center;
-                        -webkit-transform:rotateZ(180deg);
-                        transform:rotateZ(180deg);
-                        border-radius:100%;
-                        color:#c0c4cc;
-                        -webkit-transition:color .2s cubic-bezier(.645,.045,.355,1);
-                        transition:color .2s cubic-bezier(.645,.045,.355,1)
-                    }
-                    .el-select .el-input .el-select__caret.is-show-close:hover {
-                        color:#909399
-                    }
-                    .el-select .el-input.is-disabled .el-input__inner {
-                        cursor:not-allowed
-                    }
-                    .el-select .el-input.is-disabled .el-input__inner:hover {
-                        border-color:#e4e7ed
-                    }
-                    .el-range-editor.is-active,.el-range-editor.is-active:hover,.el-select .el-input.is-focus .el-input__inner {
-                        border-color:#409eff
-                    }
-                    .el-select>.el-input {
-                        display:block
-                    }
-                    .el-select__input {
-                        border:none;
-                        outline:0;
-                        padding:0;
-                        margin-left:15px;
-                        color:#666;
-                        font-size:14px;
-                        -webkit-appearance:none;
-                        -moz-appearance:none;
-                        appearance:none;
-                        height:28px;
-                        background-color:transparent
-                    }
-                    .el-select__input.is-mini {
-                        height:14px
-                    }
-                    .el-select__close {
-                        cursor:pointer;
-                        position:absolute;
-                        top:8px;
-                        z-index:1000;
-                        right:25px;
-                        color:#c0c4cc;
-                        line-height:18px;
-                        font-size:14px
-                    }
-                    .el-select__close:hover {
-                        color:#909399
-                    }
-                    .el-select__tags {
-                        position:absolute;
-                        line-height:normal;
-                        white-space:normal;
-                        z-index:1;
-                        top:50%;
-                        -webkit-transform:translateY(-50%);
-                        transform:translateY(-50%);
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        -ms-flex-wrap:wrap;
-                        flex-wrap:wrap
-                    }
-                    .el-select__tags-text {
-                        overflow:hidden;
-                        text-overflow:ellipsis
-                    }
-                    .el-select .el-tag {
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        border-color:transparent;
-                        margin:2px 0 2px 6px;
-                        background-color:#f0f2f5;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        max-width:100%;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center
-                    }
-                    .el-select .el-tag__close.el-icon-close {
-                        background-color:#c0c4cc;
-                        top:0;
-                        color:#fff;
-                        -ms-flex-negative:0;
-                        flex-shrink:0
-                    }
-                    .el-select .el-tag__close.el-icon-close:hover {
-                        background-color:#909399
-                    }
-                    .el-table,.el-table__expanded-cell {
-                        background-color:#fff
-                    }
-                    .el-select .el-tag__close.el-icon-close::before {
-                        display:block;
-                        -webkit-transform:translate(0,.5px);
-                        transform:translate(0,.5px)
-                    }
-                    .el-table {
-                        position:relative;
-                        overflow:hidden;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        -webkit-box-flex:1;
-                        -ms-flex:1;
-                        flex:1;
-                        width:100%;
-                        max-width:100%;
-                        font-size:14px;
-                        color:#606266
-                    }
-                    .el-table__empty-block {
-                        min-height:60px;
-                        text-align:center;
-                        width:100%;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center
-                    }
-                    .el-table__empty-text {
-                        line-height:60px;
-                        width:50%;
-                        color:#909399
-                    }
-                    .el-table__expand-column .cell {
-                        padding:0;
-                        text-align:center
-                    }
-                    .el-table__expand-icon {
-                        position:relative;
-                        cursor:pointer;
-                        color:#666;
-                        font-size:12px;
-                        -webkit-transition:-webkit-transform .2s ease-in-out;
-                        transition:-webkit-transform .2s ease-in-out;
-                        transition:transform .2s ease-in-out;
-                        transition:transform .2s ease-in-out,-webkit-transform .2s ease-in-out;
-                        height:20px
-                    }
-                    .el-table__expand-icon--expanded {
-                        -webkit-transform:rotate(90deg);
-                        transform:rotate(90deg)
-                    }
-                    .el-table__expand-icon>.el-icon {
-                        position:absolute;
-                        left:50%;
-                        top:50%;
-                        margin-left:-5px;
-                        margin-top:-5px
-                    }
-                    .el-table__expanded-cell[class*=cell] {
-                        padding:20px 50px
-                    }
-                    .el-table__expanded-cell:hover {
-                        background-color:transparent!important
-                    }
-                    .el-table__placeholder {
-                        display:inline-block;
-                        width:20px
-                    }
-                    .el-table__append-wrapper {
-                        overflow:hidden
-                    }
-                    .el-table--fit {
-                        border-right:0;
-                        border-bottom:0
-                    }
-                    .el-table--fit .el-table__cell.gutter {
-                        border-right-width:1px
-                    }
-                    .el-table--scrollable-x .el-table__body-wrapper {
-                        overflow-x:auto
-                    }
-                    .el-table--scrollable-y .el-table__body-wrapper {
-                        overflow-y:auto
-                    }
-                    .el-table thead {
-                        color:#909399;
-                        font-weight:500
-                    }
-                    .el-table thead.is-group th.el-table__cell {
-                        background:#f5f7fa
-                    }
-                    .el-table .el-table__cell {
-                        padding:12px 0;
-                        min-width:0;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        text-overflow:ellipsis;
-                        vertical-align:middle;
-                        position:relative;
-                        text-align:left
-                    }
-                    .el-table .el-table__cell.is-center {
-                        text-align:center
-                    }
-                    .el-table .el-table__cell.is-right {
-                        text-align:right
-                    }
-                    .el-table .el-table__cell.gutter {
-                        width:15px;
-                        border-right-width:0;
-                        border-bottom-width:0;
-                        padding:0
-                    }
-                    .el-table .el-table__cell.is-hidden>* {
-                        visibility:hidden
-                    }
-                    .el-table--medium .el-table__cell {
-                        padding:10px 0
-                    }
-                    .el-table--small {
-                        font-size:12px
-                    }
-                    .el-table--small .el-table__cell {
-                        padding:8px 0
-                    }
-                    .el-table--mini {
-                        font-size:12px
-                    }
-                    .el-table--mini .el-table__cell {
-                        padding:6px 0
-                    }
-                    .el-table tr {
-                        background-color:#fff
-                    }
-                    .el-table tr input[type=checkbox] {
-                        margin:0
-                    }
-                    .el-table td.el-table__cell,.el-table th.el-table__cell.is-leaf {
-                        border-bottom:1px solid #ebeef5
-                    }
-                    .el-table th.el-table__cell.is-sortable {
-                        cursor:pointer
-                    }
-                    .el-table th.el-table__cell {
-                        overflow:hidden;
-                        -webkit-user-select:none;
-                        -moz-user-select:none;
-                        -ms-user-select:none;
-                        user-select:none;
-                        background-color:#fff
-                    }
-                    .el-table th.el-table__cell>.cell {
-                        display:inline-block;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        position:relative;
-                        vertical-align:middle;
-                        padding-left:10px;
-                        padding-right:10px;
-                        width:100%
-                    }
-                    .el-table th.el-table__cell>.cell.highlight {
-                        color:#409eff
-                    }
-                    .el-table th.el-table__cell.required>div::before {
-                        display:inline-block;
-                        content:"";
-                        width:8px;
-                        height:8px;
-                        border-radius:50%;
-                        background:#ff4d51;
-                        margin-right:5px;
-                        vertical-align:middle
-                    }
-                    .el-table td.el-table__cell div {
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-date-table td,.el-table .cell,.el-table-filter {
-                        -webkit-box-sizing:border-box
-                    }
-                    .el-table td.el-table__cell.gutter {
-                        width:0
-                    }
-                    .el-table .cell {
-                        box-sizing:border-box;
-                        overflow:hidden;
-                        text-overflow:ellipsis;
-                        white-space:normal;
-                        word-break:break-all;
-                        line-height:23px;
-                        padding-left:10px;
-                        padding-right:10px
-                    }
-                    .el-table .cell.el-tooltip {
-                        white-space:nowrap;
-                        min-width:50px
-                    }
-                    .el-table--border,.el-table--group {
-                        border:1px solid #ebeef5
-                    }
-                    .el-table--border::after,.el-table--group::after,.el-table::before {
-                        content:'';
-                        position:absolute;
-                        background-color:#ebeef5;
-                        z-index:1
-                    }
-                    .el-table--border::after,.el-table--group::after {
-                        top:0;
-                        right:0;
-                        width:1px;
-                        height:100%
-                    }
-                    .el-table::before {
-                        left:0;
-                        bottom:0;
-                        width:100%;
-                        height:1px
-                    }
-                    .el-table--border {
-                        border-right:none;
-                        border-bottom:none
-                    }
-                    .el-table--border.el-loading-parent--relative {
-                        border-color:transparent
-                    }
-                    .el-table--border .el-table__cell,.el-table__body-wrapper .el-table--border.is-scrolling-left~.el-table__fixed {
-                        border-right:1px solid #ebeef5
-                    }
-                    .el-table--border .el-table__cell:first-child .cell {
-                        padding-left:10px
-                    }
-                    .el-table--border th.el-table__cell.gutter:last-of-type {
-                        border-bottom:1px solid #ebeef5;
-                        border-bottom-width:1px
-                    }
-                    .el-table--border th.el-table__cell,.el-table__fixed-right-patch {
-                        border-bottom:1px solid #ebeef5
-                    }
-                    .el-table--hidden {
-                        visibility:hidden
-                    }
-                    .el-table__fixed,.el-table__fixed-right {
-                        position:absolute;
-                        top:0;
-                        left:0;
-                        overflow-x:hidden;
-                        overflow-y:hidden;
-                        -webkit-box-shadow:0 0 10px rgba(0,0,0,.12);
-                        box-shadow:0 0 10px rgba(0,0,0,.12)
-                    }
-                    .el-table__fixed-right::before,.el-table__fixed::before {
-                        content:'';
-                        position:absolute;
-                        left:0;
-                        bottom:0;
-                        width:100%;
-                        height:1px;
-                        background-color:#ebeef5;
-                        z-index:4
-                    }
-                    .el-table__fixed-right-patch {
-                        position:absolute;
-                        top:-1px;
-                        right:0;
-                        background-color:#fff
-                    }
-                    .el-table__fixed-right {
-                        top:0;
-                        left:auto;
-                        right:0
-                    }
-                    .el-table__fixed-right .el-table__fixed-body-wrapper,.el-table__fixed-right .el-table__fixed-footer-wrapper,.el-table__fixed-right .el-table__fixed-header-wrapper {
-                        left:auto;
-                        right:0
-                    }
-                    .el-table__fixed-header-wrapper {
-                        position:absolute;
-                        left:0;
-                        top:0;
-                        z-index:3
-                    }
-                    .el-table__fixed-footer-wrapper {
-                        position:absolute;
-                        left:0;
-                        bottom:0;
-                        z-index:3
-                    }
-                    .el-table__fixed-footer-wrapper tbody td.el-table__cell {
-                        border-top:1px solid #ebeef5;
-                        background-color:#f5f7fa;
-                        color:#606266
-                    }
-                    .el-table__fixed-body-wrapper {
-                        position:absolute;
-                        left:0;
-                        top:37px;
-                        overflow:hidden;
-                        z-index:3
-                    }
-                    .el-table__body-wrapper,.el-table__footer-wrapper,.el-table__header-wrapper {
-                        width:100%
-                    }
-                    .el-table__footer-wrapper {
-                        margin-top:-1px
-                    }
-                    .el-table__footer-wrapper td.el-table__cell {
-                        border-top:1px solid #ebeef5
-                    }
-                    .el-table__body,.el-table__footer,.el-table__header {
-                        table-layout:fixed;
-                        border-collapse:separate
-                    }
-                    .el-table__footer-wrapper,.el-table__header-wrapper {
-                        overflow:hidden
-                    }
-                    .el-table__footer-wrapper tbody td.el-table__cell,.el-table__header-wrapper tbody td.el-table__cell {
-                        background-color:#f5f7fa;
-                        color:#606266
-                    }
-                    .el-table__body-wrapper {
-                        overflow:hidden;
-                        position:relative
-                    }
-                    .el-table__body-wrapper.is-scrolling-left~.el-table__fixed,.el-table__body-wrapper.is-scrolling-none~.el-table__fixed,.el-table__body-wrapper.is-scrolling-none~.el-table__fixed-right,.el-table__body-wrapper.is-scrolling-right~.el-table__fixed-right {
-                        -webkit-box-shadow:none;
-                        box-shadow:none
-                    }
-                    .el-table__body-wrapper .el-table--border.is-scrolling-right~.el-table__fixed-right {
-                        border-left:1px solid #ebeef5
-                    }
-                    .el-table .caret-wrapper {
-                        display:-webkit-inline-box;
-                        display:-ms-inline-flexbox;
-                        display:inline-flex;
-                        -webkit-box-orient:vertical;
-                        -webkit-box-direction:normal;
-                        -ms-flex-direction:column;
-                        flex-direction:column;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        height:34px;
-                        width:24px;
-                        vertical-align:middle;
-                        cursor:pointer;
-                        overflow:initial;
-                        position:relative
-                    }
-                    .el-table .sort-caret {
-                        width:0;
-                        height:0;
-                        border:5px solid transparent;
-                        position:absolute;
-                        left:7px
-                    }
-                    .el-table .sort-caret.ascending {
-                        border-bottom-color:#c0c4cc;
-                        top:5px
-                    }
-                    .el-table .sort-caret.descending {
-                        border-top-color:#c0c4cc;
-                        bottom:7px
-                    }
-                    .el-table .ascending .sort-caret.ascending {
-                        border-bottom-color:#409eff
-                    }
-                    .el-table .descending .sort-caret.descending {
-                        border-top-color:#409eff
-                    }
-                    .el-table .hidden-columns {
-                        visibility:hidden;
-                        position:absolute;
-                        z-index:-1
-                    }
-                    .el-table--striped .el-table__body tr.el-table__row--striped td.el-table__cell {
-                        background:#fafafa
-                    }
-                    .el-table--striped .el-table__body tr.el-table__row--striped.current-row td.el-table__cell {
-                        background-color:#ecf5ff
-                    }
-                    .el-table__body tr.hover-row.current-row>td.el-table__cell,.el-table__body tr.hover-row.el-table__row--striped.current-row>td.el-table__cell,.el-table__body tr.hover-row.el-table__row--striped>td.el-table__cell,.el-table__body tr.hover-row>td.el-table__cell {
-                        background-color:#f5f7fa
-                    }
-                    .el-table__body tr.current-row>td.el-table__cell {
-                        background-color:#ecf5ff
-                    }
-                    .el-table__column-resize-proxy {
-                        position:absolute;
-                        left:200px;
-                        top:0;
-                        bottom:0;
-                        width:0;
-                        border-left:1px solid #ebeef5;
-                        z-index:10
-                    }
-                    .el-table__column-filter-trigger {
-                        display:inline-block;
-                        line-height:34px;
-                        cursor:pointer
-                    }
-                    .el-table__column-filter-trigger i {
-                        color:#909399;
-                        font-size:12px;
-                        -webkit-transform:scale(.75);
-                        transform:scale(.75)
-                    }
-                    .el-table--enable-row-transition .el-table__body td.el-table__cell {
-                        -webkit-transition:background-color .25s ease;
-                        transition:background-color .25s ease
-                    }
-                    .el-table--enable-row-hover .el-table__body tr:hover>td.el-table__cell {
-                        background-color:#f5f7fa
-                    }
-                    .el-table--fluid-height .el-table__fixed,.el-table--fluid-height .el-table__fixed-right {
-                        bottom:0;
-                        overflow:hidden
-                    }
-                    .el-table [class*=el-table__row--level] .el-table__expand-icon {
-                        display:inline-block;
-                        width:20px;
-                        line-height:20px;
-                        height:20px;
-                        text-align:center;
-                        margin-right:3px
-                    }
-                    .el-table-column--selection .cell {
-                        padding-left:14px;
-                        padding-right:14px
-                    }
-                    .el-table-filter {
-                        border:1px solid #ebeef5;
-                        border-radius:2px;
-                        background-color:#fff;
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1);
-                        box-sizing:border-box;
-                        margin:2px 0
-                    }
-                    .el-table-filter__list {
-                        padding:5px 0;
-                        margin:0;
-                        list-style:none;
-                        min-width:100px
-                    }
-                    .el-table-filter__list-item {
-                        line-height:36px;
-                        padding:0 10px;
-                        cursor:pointer;
-                        font-size:14px
-                    }
-                    .el-table-filter__list-item:hover {
-                        background-color:#ecf5ff;
-                        color:#66b1ff
-                    }
-                    .el-table-filter__list-item.is-active {
-                        background-color:#409eff;
-                        color:#fff
-                    }
-                    .el-table-filter__content {
-                        min-width:100px
-                    }
-                    .el-table-filter__bottom {
-                        border-top:1px solid #ebeef5;
-                        padding:8px
-                    }
-                    .el-table-filter__bottom button {
-                        background:0 0;
-                        border:none;
-                        color:#606266;
-                        cursor:pointer;
-                        font-size:13px;
-                        padding:0 3px
-                    }
-                    .el-date-table td.in-range div,.el-date-table td.in-range div:hover,.el-date-table.is-week-mode .el-date-table__row.current div,.el-date-table.is-week-mode .el-date-table__row:hover div {
-                        background-color:#f2f6fc
-                    }
-                    .el-table-filter__bottom button:hover {
-                        color:#409eff
-                    }
-                    .el-table-filter__bottom button:focus {
-                        outline:0
-                    }
-                    .el-table-filter__bottom button.is-disabled {
-                        color:#c0c4cc;
-                        cursor:not-allowed
-                    }
-                    .el-table-filter__wrap {
-                        max-height:280px
-                    }
-                    .el-table-filter__checkbox-group {
-                        padding:10px
-                    }
-                    .el-table-filter__checkbox-group label.el-checkbox {
-                        display:block;
-                        margin-right:5px;
-                        margin-bottom:8px;
-                        margin-left:5px
-                    }
-                    .el-table-filter__checkbox-group .el-checkbox:last-child {
-                        margin-bottom:0
-                    }
-                    .el-date-table {
-                        font-size:12px;
-                        -webkit-user-select:none;
-                        -moz-user-select:none;
-                        -ms-user-select:none;
-                        user-select:none
-                    }
-                    .el-date-table.is-week-mode .el-date-table__row:hover td.available:hover {
-                        color:#606266
-                    }
-                    .el-date-table.is-week-mode .el-date-table__row:hover td:first-child div {
-                        margin-left:5px;
-                        border-top-left-radius:15px;
-                        border-bottom-left-radius:15px
-                    }
-                    .el-date-table.is-week-mode .el-date-table__row:hover td:last-child div {
-                        margin-right:5px;
-                        border-top-right-radius:15px;
-                        border-bottom-right-radius:15px
-                    }
-                    .el-date-table td {
-                        width:32px;
-                        height:30px;
-                        padding:4px 0;
-                        box-sizing:border-box;
-                        text-align:center;
-                        cursor:pointer;
-                        position:relative
-                    }
-                    .el-date-table td div {
-                        height:30px;
-                        padding:3px 0;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-date-table td span {
-                        width:24px;
-                        height:24px;
-                        display:block;
-                        margin:0 auto;
-                        line-height:24px;
-                        position:absolute;
-                        left:50%;
-                        -webkit-transform:translateX(-50%);
-                        transform:translateX(-50%);
-                        border-radius:50%
-                    }
-                    .el-date-table td.next-month,.el-date-table td.prev-month {
-                        color:#c0c4cc
-                    }
-                    .el-date-table td.today {
-                        position:relative
-                    }
-                    .el-date-table td.today span {
-                        color:#409eff;
-                        font-weight:700
-                    }
-                    .el-date-table td.today.end-date span,.el-date-table td.today.start-date span {
-                        color:#fff
-                    }
-                    .el-date-table td.available:hover {
-                        color:#409eff
-                    }
-                    .el-date-table td.current:not(.disabled) span {
-                        color:#fff;
-                        background-color:#409eff
-                    }
-                    .el-date-table td.end-date div,.el-date-table td.start-date div {
-                        color:#fff
-                    }
-                    .el-date-table td.end-date span,.el-date-table td.start-date span {
-                        background-color:#409eff
-                    }
-                    .el-date-table td.start-date div {
-                        margin-left:5px;
-                        border-top-left-radius:15px;
-                        border-bottom-left-radius:15px
-                    }
-                    .el-date-table td.end-date div {
-                        margin-right:5px;
-                        border-top-right-radius:15px;
-                        border-bottom-right-radius:15px
-                    }
-                    .el-date-table td.disabled div {
-                        background-color:#f5f7fa;
-                        opacity:1;
-                        cursor:not-allowed;
-                        color:#c0c4cc
-                    }
-                    .el-date-table td.selected div {
-                        margin-left:5px;
-                        margin-right:5px;
-                        background-color:#f2f6fc;
-                        border-radius:15px
-                    }
-                    .el-date-table td.selected div:hover {
-                        background-color:#f2f6fc
-                    }
-                    .el-date-table td.selected span {
-                        background-color:#409eff;
-                        color:#fff;
-                        border-radius:15px
-                    }
-                    .el-date-table td.week {
-                        font-size:80%;
-                        color:#606266
-                    }
-                    .el-month-table,.el-year-table {
-                        font-size:12px;
-                        border-collapse:collapse
-                    }
-                    .el-date-table th {
-                        padding:5px;
-                        color:#606266;
-                        font-weight:400;
-                        border-bottom:solid 1px #ebeef5
-                    }
-                    .el-month-table {
-                        margin:-1px
-                    }
-                    .el-month-table td {
-                        text-align:center;
-                        padding:8px 0;
-                        cursor:pointer
-                    }
-                    .el-month-table td div {
-                        height:48px;
-                        padding:6px 0;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-month-table td.today .cell {
-                        color:#409eff;
-                        font-weight:700
-                    }
-                    .el-month-table td.today.end-date .cell,.el-month-table td.today.start-date .cell {
-                        color:#fff
-                    }
-                    .el-month-table td.disabled .cell {
-                        background-color:#f5f7fa;
-                        cursor:not-allowed;
-                        color:#c0c4cc
-                    }
-                    .el-month-table td.disabled .cell:hover {
-                        color:#c0c4cc
-                    }
-                    .el-month-table td .cell {
-                        width:60px;
-                        height:36px;
-                        display:block;
-                        line-height:36px;
-                        color:#606266;
-                        margin:0 auto;
-                        border-radius:18px
-                    }
-                    .el-month-table td .cell:hover {
-                        color:#409eff
-                    }
-                    .el-month-table td.in-range div,.el-month-table td.in-range div:hover {
-                        background-color:#f2f6fc
-                    }
-                    .el-month-table td.end-date div,.el-month-table td.start-date div {
-                        color:#fff
-                    }
-                    .el-month-table td.end-date .cell,.el-month-table td.start-date .cell {
-                        color:#fff;
-                        background-color:#409eff
-                    }
-                    .el-month-table td.start-date div {
-                        border-top-left-radius:24px;
-                        border-bottom-left-radius:24px
-                    }
-                    .el-month-table td.end-date div {
-                        border-top-right-radius:24px;
-                        border-bottom-right-radius:24px
-                    }
-                    .el-month-table td.current:not(.disabled) .cell {
-                        color:#409eff
-                    }
-                    .el-year-table {
-                        margin:-1px
-                    }
-                    .el-year-table .el-icon {
-                        color:#303133
-                    }
-                    .el-year-table td {
-                        text-align:center;
-                        padding:20px 3px;
-                        cursor:pointer
-                    }
-                    .el-year-table td.today .cell {
-                        color:#409eff;
-                        font-weight:700
-                    }
-                    .el-year-table td.disabled .cell {
-                        background-color:#f5f7fa;
-                        cursor:not-allowed;
-                        color:#c0c4cc
-                    }
-                    .el-year-table td.disabled .cell:hover {
-                        color:#c0c4cc
-                    }
-                    .el-year-table td .cell {
-                        width:48px;
-                        height:32px;
-                        display:block;
-                        line-height:32px;
-                        color:#606266;
-                        margin:0 auto
-                    }
-                    .el-year-table td .cell:hover,.el-year-table td.current:not(.disabled) .cell {
-                        color:#409eff
-                    }
-                    .el-date-range-picker {
-                        width:646px
-                    }
-                    .el-date-range-picker.has-sidebar {
-                        width:756px
-                    }
-                    .el-date-range-picker table {
-                        table-layout:fixed;
-                        width:100%
-                    }
-                    .el-date-range-picker .el-picker-panel__body {
-                        min-width:513px
-                    }
-                    .el-date-range-picker .el-picker-panel__content {
-                        margin:0
-                    }
-                    .el-date-range-picker__header {
-                        position:relative;
-                        text-align:center;
-                        height:28px
-                    }
-                    .el-date-range-picker__header [class*=arrow-left] {
-                        float:left
-                    }
-                    .el-date-range-picker__header [class*=arrow-right] {
-                        float:right
-                    }
-                    .el-date-range-picker__header div {
-                        font-size:16px;
-                        font-weight:500;
-                        margin-right:50px
-                    }
-                    .el-date-range-picker__content {
-                        float:left;
-                        width:50%;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        margin:0;
-                        padding:16px
-                    }
-                    .el-date-range-picker__content.is-left {
-                        border-right:1px solid #e4e4e4
-                    }
-                    .el-date-range-picker__content .el-date-range-picker__header div {
-                        margin-left:50px;
-                        margin-right:50px
-                    }
-                    .el-date-range-picker__editors-wrap {
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        display:table-cell
-                    }
-                    .el-date-range-picker__editors-wrap.is-right {
-                        text-align:right
-                    }
-                    .el-date-range-picker__time-header {
-                        position:relative;
-                        border-bottom:1px solid #e4e4e4;
-                        font-size:12px;
-                        padding:8px 5px 5px;
-                        display:table;
-                        width:100%;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-date-range-picker__time-header>.el-icon-arrow-right {
-                        font-size:20px;
-                        vertical-align:middle;
-                        display:table-cell;
-                        color:#303133
-                    }
-                    .el-date-range-picker__time-picker-wrap {
-                        position:relative;
-                        display:table-cell;
-                        padding:0 5px
-                    }
-                    .el-date-range-picker__time-picker-wrap .el-picker-panel {
-                        position:absolute;
-                        top:13px;
-                        right:0;
-                        z-index:1;
-                        background:#fff
-                    }
-                    .el-date-picker {
-                        width:322px
-                    }
-                    .el-date-picker.has-sidebar.has-time {
-                        width:434px
-                    }
-                    .el-date-picker.has-sidebar {
-                        width:438px
-                    }
-                    .el-date-picker.has-time .el-picker-panel__body-wrapper {
-                        position:relative
-                    }
-                    .el-date-picker .el-picker-panel__content {
-                        width:292px
-                    }
-                    .el-date-picker table {
-                        table-layout:fixed;
-                        width:100%
-                    }
-                    .el-date-picker__editor-wrap {
-                        position:relative;
-                        display:table-cell;
-                        padding:0 5px
-                    }
-                    .el-date-picker__time-header {
-                        position:relative;
-                        border-bottom:1px solid #e4e4e4;
-                        font-size:12px;
-                        padding:8px 5px 5px;
-                        display:table;
-                        width:100%;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-date-picker__header {
-                        margin:12px;
-                        text-align:center
-                    }
-                    .el-date-picker__header--bordered {
-                        margin-bottom:0;
-                        padding-bottom:12px;
-                        border-bottom:solid 1px #ebeef5
-                    }
-                    .el-date-picker__header--bordered+.el-picker-panel__content {
-                        margin-top:0
-                    }
-                    .el-date-picker__header-label {
-                        font-size:16px;
-                        font-weight:500;
-                        padding:0 5px;
-                        line-height:22px;
-                        text-align:center;
-                        cursor:pointer;
-                        color:#606266
-                    }
-                    .el-date-picker__header-label.active,.el-date-picker__header-label:hover {
-                        color:#409eff
-                    }
-                    .el-date-picker__prev-btn {
-                        float:left
-                    }
-                    .el-date-picker__next-btn {
-                        float:right
-                    }
-                    .el-date-picker__time-wrap {
-                        padding:10px;
-                        text-align:center
-                    }
-                    .el-date-picker__time-label {
-                        float:left;
-                        cursor:pointer;
-                        line-height:30px;
-                        margin-left:10px
-                    }
-                    .time-select {
-                        margin:5px 0;
-                        min-width:0
-                    }
-                    .time-select .el-picker-panel__content {
-                        max-height:200px;
-                        margin:0
-                    }
-                    .time-select-item {
-                        padding:8px 10px;
-                        font-size:14px;
-                        line-height:20px
-                    }
-                    .time-select-item.selected:not(.disabled) {
-                        color:#409eff;
-                        font-weight:700
-                    }
-                    .time-select-item.disabled {
-                        color:#e4e7ed;
-                        cursor:not-allowed
-                    }
-                    .time-select-item:hover {
-                        background-color:#f5f7fa;
-                        font-weight:700;
-                        cursor:pointer
-                    }
-                    .el-date-editor {
-                        position:relative;
-                        display:inline-block;
-                        text-align:left
-                    }
-                    .el-date-editor.el-input,.el-date-editor.el-input__inner {
-                        width:220px
-                    }
-                    .el-date-editor--monthrange.el-input,.el-date-editor--monthrange.el-input__inner {
-                        width:300px
-                    }
-                    .el-date-editor--daterange.el-input,.el-date-editor--daterange.el-input__inner,.el-date-editor--timerange.el-input,.el-date-editor--timerange.el-input__inner {
-                        width:350px
-                    }
-                    .el-date-editor--datetimerange.el-input,.el-date-editor--datetimerange.el-input__inner {
-                        width:400px
-                    }
-                    .el-date-editor--dates .el-input__inner {
-                        text-overflow:ellipsis;
-                        white-space:nowrap
-                    }
-                    .el-date-editor .el-icon-circle-close {
-                        cursor:pointer
-                    }
-                    .el-date-editor .el-range__icon {
-                        font-size:14px;
-                        margin-left:-5px;
-                        color:#c0c4cc;
-                        float:left;
-                        line-height:32px
-                    }
-                    .el-date-editor .el-range-input {
-                        -webkit-appearance:none;
-                        -moz-appearance:none;
-                        appearance:none;
-                        border:none;
-                        outline:0;
-                        display:inline-block;
-                        height:100%;
-                        margin:0;
-                        padding:0;
-                        width:39%;
-                        text-align:center;
-                        font-size:14px;
-                        color:#606266
-                    }
-                    .el-date-editor .el-range-input::-webkit-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-date-editor .el-range-input:-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-date-editor .el-range-input::-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-date-editor .el-range-input::placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-date-editor .el-range-separator {
-                        display:inline-block;
-                        height:100%;
-                        padding:0 5px;
-                        margin:0;
-                        text-align:center;
-                        line-height:32px;
-                        font-size:14px;
-                        width:5%;
-                        color:#303133
-                    }
-                    .el-date-editor .el-range__close-icon {
-                        font-size:14px;
-                        color:#c0c4cc;
-                        width:25px;
-                        display:inline-block;
-                        float:right;
-                        line-height:32px
-                    }
-                    .el-range-editor.el-input__inner {
-                        display:-webkit-inline-box;
-                        display:-ms-inline-flexbox;
-                        display:inline-flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        padding:3px 10px
-                    }
-                    .el-range-editor .el-range-input {
-                        line-height:1
-                    }
-                    .el-range-editor--medium.el-input__inner {
-                        height:36px
-                    }
-                    .el-range-editor--medium .el-range-separator {
-                        line-height:28px;
-                        font-size:14px
-                    }
-                    .el-range-editor--medium .el-range-input {
-                        font-size:14px
-                    }
-                    .el-range-editor--medium .el-range__close-icon,.el-range-editor--medium .el-range__icon {
-                        line-height:28px
-                    }
-                    .el-range-editor--small.el-input__inner {
-                        height:32px
-                    }
-                    .el-range-editor--small .el-range-separator {
-                        line-height:24px;
-                        font-size:13px
-                    }
-                    .el-range-editor--small .el-range-input {
-                        font-size:13px
-                    }
-                    .el-range-editor--small .el-range__close-icon,.el-range-editor--small .el-range__icon {
-                        line-height:24px
-                    }
-                    .el-range-editor--mini.el-input__inner {
-                        height:28px
-                    }
-                    .el-range-editor--mini .el-range-separator {
-                        line-height:20px;
-                        font-size:12px
-                    }
-                    .el-range-editor--mini .el-range-input {
-                        font-size:12px
-                    }
-                    .el-range-editor--mini .el-range__close-icon,.el-range-editor--mini .el-range__icon {
-                        line-height:20px
-                    }
-                    .el-range-editor.is-disabled {
-                        background-color:#f5f7fa;
-                        border-color:#e4e7ed;
-                        color:#c0c4cc;
-                        cursor:not-allowed
-                    }
-                    .el-range-editor.is-disabled:focus,.el-range-editor.is-disabled:hover {
-                        border-color:#e4e7ed
-                    }
-                    .el-range-editor.is-disabled input {
-                        background-color:#f5f7fa;
-                        color:#c0c4cc;
-                        cursor:not-allowed
-                    }
-                    .el-range-editor.is-disabled input::-webkit-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-range-editor.is-disabled input:-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-range-editor.is-disabled input::-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-range-editor.is-disabled input::placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-range-editor.is-disabled .el-range-separator {
-                        color:#c0c4cc
-                    }
-                    .el-picker-panel {
-                        color:#606266;
-                        border:1px solid #e4e7ed;
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1);
-                        background:#fff;
-                        border-radius:4px;
-                        line-height:30px;
-                        margin:5px 0
-                    }
-                    .el-picker-panel__body-wrapper::after,.el-picker-panel__body::after {
-                        content:"";
-                        display:table;
-                        clear:both
-                    }
-                    .el-picker-panel__content {
-                        position:relative;
-                        margin:15px
-                    }
-                    .el-picker-panel__footer {
-                        border-top:1px solid #e4e4e4;
-                        padding:4px;
-                        text-align:right;
-                        background-color:#fff;
-                        position:relative;
-                        font-size:0
-                    }
-                    .el-picker-panel__shortcut {
-                        display:block;
-                        width:100%;
-                        border:0;
-                        background-color:transparent;
-                        line-height:28px;
-                        font-size:14px;
-                        color:#606266;
-                        padding-left:12px;
-                        text-align:left;
-                        outline:0;
-                        cursor:pointer
-                    }
-                    .el-picker-panel__shortcut:hover {
-                        color:#409eff
-                    }
-                    .el-picker-panel__shortcut.active {
-                        background-color:#e6f1fe;
-                        color:#409eff
-                    }
-                    .el-picker-panel__btn {
-                        border:1px solid #dcdcdc;
-                        color:#333;
-                        line-height:24px;
-                        border-radius:2px;
-                        padding:0 20px;
-                        cursor:pointer;
-                        background-color:transparent;
-                        outline:0;
-                        font-size:12px
-                    }
-                    .el-picker-panel__btn[disabled] {
-                        color:#ccc;
-                        cursor:not-allowed
-                    }
-                    .el-picker-panel__icon-btn {
-                        font-size:12px;
-                        color:#303133;
-                        border:0;
-                        background:0 0;
-                        cursor:pointer;
-                        outline:0;
-                        margin-top:8px
-                    }
-                    .el-picker-panel__icon-btn:hover {
-                        color:#409eff
-                    }
-                    .el-picker-panel__icon-btn.is-disabled {
-                        color:#bbb
-                    }
-                    .el-picker-panel__icon-btn.is-disabled:hover {
-                        cursor:not-allowed
-                    }
-                    .el-picker-panel__link-btn {
-                        vertical-align:middle
-                    }
-                    .el-picker-panel [slot=sidebar],.el-picker-panel__sidebar {
-                        position:absolute;
-                        top:0;
-                        bottom:0;
-                        width:110px;
-                        border-right:1px solid #e4e4e4;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        padding-top:6px;
-                        background-color:#fff;
-                        overflow:auto
-                    }
-                    .el-picker-panel [slot=sidebar]+.el-picker-panel__body,.el-picker-panel__sidebar+.el-picker-panel__body {
-                        margin-left:110px
-                    }
-                    .el-time-spinner.has-seconds .el-time-spinner__wrapper {
-                        width:33.3%
-                    }
-                    .el-time-spinner__wrapper {
-                        max-height:190px;
-                        overflow:auto;
-                        display:inline-block;
-                        width:50%;
-                        vertical-align:top;
-                        position:relative
-                    }
-                    .el-time-spinner__wrapper .el-scrollbar__wrap:not(.el-scrollbar__wrap--hidden-default) {
-                        padding-bottom:15px
-                    }
-                    .el-time-spinner__input.el-input .el-input__inner,.el-time-spinner__list {
-                        padding:0;
-                        text-align:center
-                    }
-                    .el-time-spinner__wrapper.is-arrow {
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        text-align:center;
-                        overflow:hidden
-                    }
-                    .el-time-spinner__wrapper.is-arrow .el-time-spinner__list {
-                        -webkit-transform:translateY(-32px);
-                        transform:translateY(-32px)
-                    }
-                    .el-time-spinner__wrapper.is-arrow .el-time-spinner__item:hover:not(.disabled):not(.active) {
-                        background:#fff;
-                        cursor:default
-                    }
-                    .el-time-spinner__arrow {
-                        font-size:12px;
-                        color:#909399;
-                        position:absolute;
-                        left:0;
-                        width:100%;
-                        z-index:1;
-                        text-align:center;
-                        height:30px;
-                        line-height:30px;
-                        cursor:pointer
-                    }
-                    .el-time-spinner__arrow:hover {
-                        color:#409eff
-                    }
-                    .el-time-spinner__arrow.el-icon-arrow-up {
-                        top:10px
-                    }
-                    .el-time-spinner__arrow.el-icon-arrow-down {
-                        bottom:10px
-                    }
-                    .el-time-spinner__input.el-input {
-                        width:70%
-                    }
-                    .el-time-spinner__list {
-                        margin:0;
-                        list-style:none
-                    }
-                    .el-time-spinner__list::after,.el-time-spinner__list::before {
-                        content:'';
-                        display:block;
-                        width:100%;
-                        height:80px
-                    }
-                    .el-time-spinner__item {
-                        height:32px;
-                        line-height:32px;
-                        font-size:12px;
-                        color:#606266
-                    }
-                    .el-time-spinner__item:hover:not(.disabled):not(.active) {
-                        background:#f5f7fa;
-                        cursor:pointer
-                    }
-                    .el-time-spinner__item.active:not(.disabled) {
-                        color:#303133;
-                        font-weight:700
-                    }
-                    .el-time-spinner__item.disabled {
-                        color:#c0c4cc;
-                        cursor:not-allowed
-                    }
-                    .el-time-panel {
-                        margin:5px 0;
-                        border:1px solid #e4e7ed;
-                        background-color:#fff;
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1);
-                        border-radius:2px;
-                        position:absolute;
-                        width:180px;
-                        left:0;
-                        z-index:1000;
-                        -webkit-user-select:none;
-                        -moz-user-select:none;
-                        -ms-user-select:none;
-                        user-select:none;
-                        -webkit-box-sizing:content-box;
-                        box-sizing:content-box
-                    }
-                    .el-time-panel__content {
-                        font-size:0;
-                        position:relative;
-                        overflow:hidden
-                    }
-                    .el-time-panel__content::after,.el-time-panel__content::before {
-                        content:"";
-                        top:50%;
-                        position:absolute;
-                        margin-top:-15px;
-                        height:32px;
-                        z-index:-1;
-                        left:0;
-                        right:0;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        padding-top:6px;
-                        text-align:left;
-                        border-top:1px solid #e4e7ed;
-                        border-bottom:1px solid #e4e7ed
-                    }
-                    .el-time-panel__content::after {
-                        left:50%;
-                        margin-left:12%;
-                        margin-right:12%
-                    }
-                    .el-time-panel__content::before {
-                        padding-left:50%;
-                        margin-right:12%;
-                        margin-left:12%
-                    }
-                    .el-time-panel__content.has-seconds::after {
-                        left:calc(100% / 3 * 2)
-                    }
-                    .el-time-panel__content.has-seconds::before {
-                        padding-left:calc(100% / 3)
-                    }
-                    .el-time-panel__footer {
-                        border-top:1px solid #e4e4e4;
-                        padding:4px;
-                        height:36px;
-                        line-height:25px;
-                        text-align:right;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-time-panel__btn {
-                        border:none;
-                        line-height:28px;
-                        padding:0 5px;
-                        margin:0 5px;
-                        cursor:pointer;
-                        background-color:transparent;
-                        outline:0;
-                        font-size:12px;
-                        color:#303133
-                    }
-                    .el-time-panel__btn.confirm {
-                        font-weight:800;
-                        color:#409eff
-                    }
-                    .el-time-range-picker {
-                        width:354px;
-                        overflow:visible
-                    }
-                    .el-time-range-picker__content {
-                        position:relative;
-                        text-align:center;
-                        padding:10px
-                    }
-                    .el-time-range-picker__cell {
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        margin:0;
-                        padding:4px 7px 7px;
-                        width:50%;
-                        display:inline-block
-                    }
-                    .el-time-range-picker__header {
-                        margin-bottom:5px;
-                        text-align:center;
-                        font-size:14px
-                    }
-                    .el-time-range-picker__body {
-                        border-radius:2px;
-                        border:1px solid #e4e7ed
-                    }
-                    .el-popover {
-                        position:absolute;
-                        background:#fff;
-                        min-width:150px;
-                        border-radius:4px;
-                        border:1px solid #ebeef5;
-                        padding:12px;
-                        z-index:2000;
-                        color:#606266;
-                        line-height:1.4;
-                        text-align:justify;
-                        font-size:14px;
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1);
-                        word-break:break-all
-                    }
-                    .el-card.is-always-shadow,.el-card.is-hover-shadow:focus,.el-card.is-hover-shadow:hover,.el-cascader__dropdown,.el-color-picker__panel,.el-message-box,.el-notification {
-                        -webkit-box-shadow:0 2px 12px 0 rgba(0,0,0,.1)
-                    }
-                    .el-popover--plain {
-                        padding:18px 20px
-                    }
-                    .el-popover__title {
-                        color:#303133;
-                        font-size:16px;
-                        line-height:1;
-                        margin-bottom:12px
-                    }
-                    .el-popover:focus,.el-popover:focus:active,.el-popover__reference:focus:hover,.el-popover__reference:focus:not(.focusing) {
-                        outline-width:0
-                    }
-                    .v-modal-enter {
-                        -webkit-animation:v-modal-in .2s ease;
-                        animation:v-modal-in .2s ease
-                    }
-                    .v-modal-leave {
-                        -webkit-animation:v-modal-out .2s ease forwards;
-                        animation:v-modal-out .2s ease forwards
-                    }
-                    @keyframes v-modal-in {
-                        0% {
-                        opacity:0
-                    }
-                    }@keyframes v-modal-out {
-                        100% {
-                        opacity:0
-                    }
-                    }.v-modal {
-                        position:fixed;
-                        left:0;
-                        top:0;
-                        width:100%;
-                        height:100%;
-                        opacity:.5;
-                        background:#000
-                    }
-                    .el-popup-parent--hidden {
-                        overflow:hidden
-                    }
-                    .el-message-box {
-                        display:inline-block;
-                        width:420px;
-                        padding-bottom:10px;
-                        vertical-align:middle;
-                        background-color:#fff;
-                        border-radius:4px;
-                        border:1px solid #ebeef5;
-                        font-size:18px;
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1);
-                        text-align:left;
-                        overflow:hidden;
-                        -webkit-backface-visibility:hidden;
-                        backface-visibility:hidden
-                    }
-                    .el-message-box__wrapper {
-                        position:fixed;
-                        top:0;
-                        bottom:0;
-                        left:0;
-                        right:0;
-                        text-align:center
-                    }
-                    .el-message-box__wrapper::after {
-                        content:"";
-                        display:inline-block;
-                        height:100%;
-                        width:0;
-                        vertical-align:middle
-                    }
-                    .el-message-box__header {
-                        position:relative;
-                        padding:15px 15px 10px
-                    }
-                    .el-message-box__title {
-                        padding-left:0;
-                        margin-bottom:0;
-                        font-size:18px;
-                        line-height:1;
-                        color:#303133
-                    }
-                    .el-message-box__headerbtn {
-                        position:absolute;
-                        top:15px;
-                        right:15px;
-                        padding:0;
-                        border:none;
-                        outline:0;
-                        background:0 0;
-                        font-size:16px;
-                        cursor:pointer
-                    }
-                    .el-form-item.is-error .el-input__inner,.el-form-item.is-error .el-input__inner:focus,.el-form-item.is-error .el-textarea__inner,.el-form-item.is-error .el-textarea__inner:focus,.el-message-box__input input.invalid,.el-message-box__input input.invalid:focus {
-                        border-color:#f56c6c
-                    }
-                    .el-message-box__headerbtn .el-message-box__close {
-                        color:#909399
-                    }
-                    .el-message-box__headerbtn:focus .el-message-box__close,.el-message-box__headerbtn:hover .el-message-box__close {
-                        color:#409eff
-                    }
-                    .el-message-box__content {
-                        padding:10px 15px;
-                        color:#606266;
-                        font-size:14px
-                    }
-                    .el-message-box__container {
-                        position:relative
-                    }
-                    .el-message-box__input {
-                        padding-top:15px
-                    }
-                    .el-message-box__status {
-                        position:absolute;
-                        top:50%;
-                        -webkit-transform:translateY(-50%);
-                        transform:translateY(-50%);
-                        font-size:24px!important
-                    }
-                    .el-message-box__status::before {
-                        padding-left:1px
-                    }
-                    .el-message-box__status+.el-message-box__message {
-                        padding-left:36px;
-                        padding-right:12px
-                    }
-                    .el-message-box__status.el-icon-success {
-                        color:#67c23a
-                    }
-                    .el-message-box__status.el-icon-info {
-                        color:#909399
-                    }
-                    .el-message-box__status.el-icon-warning {
-                        color:#e6a23c
-                    }
-                    .el-message-box__status.el-icon-error {
-                        color:#f56c6c
-                    }
-                    .el-message-box__message {
-                        margin:0
-                    }
-                    .el-message-box__message p {
-                        margin:0;
-                        line-height:24px
-                    }
-                    .el-message-box__errormsg {
-                        color:#f56c6c;
-                        font-size:12px;
-                        min-height:18px;
-                        margin-top:2px
-                    }
-                    .el-message-box__btns {
-                        padding:5px 15px 0;
-                        text-align:right
-                    }
-                    .el-message-box__btns button:nth-child(2) {
-                        margin-left:10px
-                    }
-                    .el-message-box__btns-reverse {
-                        -webkit-box-orient:horizontal;
-                        -webkit-box-direction:reverse;
-                        -ms-flex-direction:row-reverse;
-                        flex-direction:row-reverse
-                    }
-                    .el-message-box--center {
-                        padding-bottom:30px
-                    }
-                    .el-message-box--center .el-message-box__header {
-                        padding-top:30px
-                    }
-                    .el-message-box--center .el-message-box__title {
-                        position:relative;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center
-                    }
-                    .el-message-box--center .el-message-box__status {
-                        position:relative;
-                        top:auto;
-                        padding-right:5px;
-                        text-align:center;
-                        -webkit-transform:translateY(-1px);
-                        transform:translateY(-1px)
-                    }
-                    .el-message-box--center .el-message-box__message {
-                        margin-left:0
-                    }
-                    .el-message-box--center .el-message-box__btns,.el-message-box--center .el-message-box__content {
-                        text-align:center
-                    }
-                    .el-message-box--center .el-message-box__content {
-                        padding-left:27px;
-                        padding-right:27px
-                    }
-                    .msgbox-fade-enter-active {
-                        -webkit-animation:msgbox-fade-in .3s;
-                        animation:msgbox-fade-in .3s
-                    }
-                    .msgbox-fade-leave-active {
-                        -webkit-animation:msgbox-fade-out .3s;
-                        animation:msgbox-fade-out .3s
-                    }
-                    @-webkit-keyframes msgbox-fade-in {
-                        0% {
-                        -webkit-transform:translate3d(0,-20px,0);
-                        transform:translate3d(0,-20px,0);
-                        opacity:0
-                    }
-                    100% {
-                        -webkit-transform:translate3d(0,0,0);
-                        transform:translate3d(0,0,0);
-                        opacity:1
-                    }
-                    }@keyframes msgbox-fade-in {
-                        0% {
-                        -webkit-transform:translate3d(0,-20px,0);
-                        transform:translate3d(0,-20px,0);
-                        opacity:0
-                    }
-                    100% {
-                        -webkit-transform:translate3d(0,0,0);
-                        transform:translate3d(0,0,0);
-                        opacity:1
-                    }
-                    }@-webkit-keyframes msgbox-fade-out {
-                        0% {
-                        -webkit-transform:translate3d(0,0,0);
-                        transform:translate3d(0,0,0);
-                        opacity:1
-                    }
-                    100% {
-                        -webkit-transform:translate3d(0,-20px,0);
-                        transform:translate3d(0,-20px,0);
-                        opacity:0
-                    }
-                    }@keyframes msgbox-fade-out {
-                        0% {
-                        -webkit-transform:translate3d(0,0,0);
-                        transform:translate3d(0,0,0);
-                        opacity:1
-                    }
-                    100% {
-                        -webkit-transform:translate3d(0,-20px,0);
-                        transform:translate3d(0,-20px,0);
-                        opacity:0
-                    }
-                    }.el-breadcrumb {
-                        font-size:14px;
-                        line-height:1
-                    }
-                    .el-breadcrumb::after,.el-breadcrumb::before {
-                        display:table;
-                        content:""
-                    }
-                    .el-breadcrumb::after {
-                        clear:both
-                    }
-                    .el-breadcrumb__separator {
-                        margin:0 9px;
-                        font-weight:700;
-                        color:#c0c4cc
-                    }
-                    .el-breadcrumb__separator[class*=icon] {
-                        margin:0 6px;
-                        font-weight:400
-                    }
-                    .el-breadcrumb__item {
-                        float:left
-                    }
-                    .el-breadcrumb__inner {
-                        color:#606266
-                    }
-                    .el-breadcrumb__inner a,.el-breadcrumb__inner.is-link {
-                        font-weight:700;
-                        text-decoration:none;
-                        -webkit-transition:color .2s cubic-bezier(.645,.045,.355,1);
-                        transition:color .2s cubic-bezier(.645,.045,.355,1);
-                        color:#303133
-                    }
-                    .el-breadcrumb__inner a:hover,.el-breadcrumb__inner.is-link:hover {
-                        color:#409eff;
-                        cursor:pointer
-                    }
-                    .el-breadcrumb__item:last-child .el-breadcrumb__inner,.el-breadcrumb__item:last-child .el-breadcrumb__inner a,.el-breadcrumb__item:last-child .el-breadcrumb__inner a:hover,.el-breadcrumb__item:last-child .el-breadcrumb__inner:hover {
-                        font-weight:400;
-                        color:#606266;
-                        cursor:text
-                    }
-                    .el-form--label-left .el-form-item__label {
-                        text-align:left
-                    }
-                    .el-form--label-top .el-form-item__label {
-                        float:none;
-                        display:inline-block;
-                        text-align:left;
-                        padding:0 0 10px
-                    }
-                    .el-form--inline .el-form-item {
-                        display:inline-block;
-                        margin-right:10px;
-                        vertical-align:top
-                    }
-                    .el-form--inline .el-form-item__label {
-                        float:none;
-                        display:inline-block
-                    }
-                    .el-form--inline .el-form-item__content {
-                        display:inline-block;
-                        vertical-align:top
-                    }
-                    .el-form--inline.el-form--label-top .el-form-item__content {
-                        display:block
-                    }
-                    .el-form-item {
-                        margin-bottom:22px
-                    }
-                    .el-form-item::after,.el-form-item::before {
-                        display:table;
-                        content:""
-                    }
-                    .el-form-item::after {
-                        clear:both
-                    }
-                    .el-form-item .el-form-item {
-                        margin-bottom:0
-                    }
-                    .el-form-item--mini.el-form-item,.el-form-item--small.el-form-item {
-                        margin-bottom:18px
-                    }
-                    .el-form-item .el-input__validateIcon {
-                        display:none
-                    }
-                    .el-form-item--medium .el-form-item__content,.el-form-item--medium .el-form-item__label {
-                        line-height:36px
-                    }
-                    .el-form-item--small .el-form-item__content,.el-form-item--small .el-form-item__label {
-                        line-height:32px
-                    }
-                    .el-form-item--small .el-form-item__error {
-                        padding-top:2px
-                    }
-                    .el-form-item--mini .el-form-item__content,.el-form-item--mini .el-form-item__label {
-                        line-height:28px
-                    }
-                    .el-form-item--mini .el-form-item__error {
-                        padding-top:1px
-                    }
-                    .el-form-item__label-wrap {
-                        float:left
-                    }
-                    .el-form-item__label-wrap .el-form-item__label {
-                        display:inline-block;
-                        float:none
-                    }
-                    .el-form-item__label {
-                        text-align:right;
-                        vertical-align:middle;
-                        float:left;
-                        font-size:14px;
-                        color:#606266;
-                        line-height:40px;
-                        padding:0 12px 0 0;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-form-item__content {
-                        line-height:40px;
-                        position:relative;
-                        font-size:14px
-                    }
-                    .el-form-item__content::after,.el-form-item__content::before {
-                        display:table;
-                        content:""
-                    }
-                    .el-form-item__content::after {
-                        clear:both
-                    }
-                    .el-form-item__content .el-input-group {
-                        vertical-align:top
-                    }
-                    .el-form-item__error {
-                        color:#f56c6c;
-                        font-size:12px;
-                        line-height:1;
-                        padding-top:4px;
-                        position:absolute;
-                        top:100%;
-                        left:0
-                    }
-                    .el-form-item__error--inline {
-                        position:relative;
-                        top:auto;
-                        left:auto;
-                        display:inline-block;
-                        margin-left:10px
-                    }
-                    .el-form-item.is-required:not(.is-no-asterisk) .el-form-item__label-wrap>.el-form-item__label:before,.el-form-item.is-required:not(.is-no-asterisk)>.el-form-item__label:before {
-                        content:'*';
-                        color:#f56c6c;
-                        margin-right:4px
-                    }
-                    .el-form-item.is-error .el-input-group__append .el-input__inner,.el-form-item.is-error .el-input-group__prepend .el-input__inner {
-                        border-color:transparent
-                    }
-                    .el-form-item.is-error .el-input__validateIcon {
-                        color:#f56c6c
-                    }
-                    .el-form-item--feedback .el-input__validateIcon {
-                        display:inline-block
-                    }
-                    .el-tabs__header {
-                        padding:0;
-                        position:relative;
-                        margin:0 0 15px
-                    }
-                    .el-tabs__active-bar {
-                        position:absolute;
-                        bottom:0;
-                        left:0;
-                        height:2px;
-                        background-color:#409eff;
-                        z-index:1;
-                        -webkit-transition:-webkit-transform .3s cubic-bezier(.645,.045,.355,1);
-                        transition:-webkit-transform .3s cubic-bezier(.645,.045,.355,1);
-                        transition:transform .3s cubic-bezier(.645,.045,.355,1);
-                        transition:transform .3s cubic-bezier(.645,.045,.355,1),-webkit-transform .3s cubic-bezier(.645,.045,.355,1);
-                        list-style:none
-                    }
-                    .el-tabs__new-tab {
-                        float:right;
-                        border:1px solid #d3dce6;
-                        height:18px;
-                        width:18px;
-                        line-height:18px;
-                        margin:12px 0 9px 10px;
-                        border-radius:3px;
-                        text-align:center;
-                        font-size:12px;
-                        color:#d3dce6;
-                        cursor:pointer;
-                        -webkit-transition:all .15s;
-                        transition:all .15s
-                    }
-                    .el-tabs__new-tab .el-icon-plus {
-                        -webkit-transform:scale(.8,.8);
-                        transform:scale(.8,.8)
-                    }
-                    .el-tabs__new-tab:hover {
-                        color:#409eff
-                    }
-                    .el-tabs__nav-wrap {
-                        overflow:hidden;
-                        margin-bottom:-1px;
-                        position:relative
-                    }
-                    .el-tabs__nav-wrap::after {
-                        content:"";
-                        position:absolute;
-                        left:0;
-                        bottom:0;
-                        width:100%;
-                        height:2px;
-                        background-color:#e4e7ed;
-                        z-index:1
-                    }
-                    .el-tabs__nav-wrap.is-scrollable {
-                        padding:0 20px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-tabs__nav-scroll {
-                        overflow:hidden
-                    }
-                    .el-tabs__nav-next,.el-tabs__nav-prev {
-                        position:absolute;
-                        cursor:pointer;
-                        line-height:44px;
-                        font-size:12px;
-                        color:#909399
-                    }
-                    .el-tabs__nav-next {
-                        right:0
-                    }
-                    .el-tabs__nav-prev {
-                        left:0
-                    }
-                    .el-tabs__nav {
-                        white-space:nowrap;
-                        position:relative;
-                        -webkit-transition:-webkit-transform .3s;
-                        transition:-webkit-transform .3s;
-                        transition:transform .3s;
-                        transition:transform .3s,-webkit-transform .3s;
-                        float:left;
-                        z-index:2
-                    }
-                    .el-tabs__nav.is-stretch {
-                        min-width:100%;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex
-                    }
-                    .el-tabs__nav.is-stretch>* {
-                        -webkit-box-flex:1;
-                        -ms-flex:1;
-                        flex:1;
-                        text-align:center
-                    }
-                    .el-tabs__item {
-                        padding:0 20px;
-                        height:40px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        line-height:40px;
-                        display:inline-block;
-                        list-style:none;
-                        font-size:14px;
-                        font-weight:500;
-                        color:#303133;
-                        position:relative
-                    }
-                    .el-tabs__item:focus,.el-tabs__item:focus:active {
-                        outline:0
-                    }
-                    .el-tabs__item:focus.is-active.is-focus:not(:active) {
-                        -webkit-box-shadow:0 0 2px 2px #409eff inset;
-                        box-shadow:0 0 2px 2px #409eff inset;
-                        border-radius:3px
-                    }
-                    .el-tabs__item .el-icon-close {
-                        border-radius:50%;
-                        text-align:center;
-                        -webkit-transition:all .3s cubic-bezier(.645,.045,.355,1);
-                        transition:all .3s cubic-bezier(.645,.045,.355,1);
-                        margin-left:5px
-                    }
-                    .el-tabs__item .el-icon-close:before {
-                        -webkit-transform:scale(.9);
-                        transform:scale(.9);
-                        display:inline-block
-                    }
-                    .el-tabs--card>.el-tabs__header .el-tabs__active-bar,.el-tabs--left.el-tabs--card .el-tabs__active-bar.is-left,.el-tabs--right.el-tabs--card .el-tabs__active-bar.is-right {
-                        display:none
-                    }
-                    .el-tabs__item .el-icon-close:hover {
-                        background-color:#c0c4cc;
-                        color:#fff
-                    }
-                    .el-tabs__item.is-active {
-                        color:#409eff
-                    }
-                    .el-tabs__item:hover {
-                        color:#409eff;
-                        cursor:pointer
-                    }
-                    .el-tabs__item.is-disabled {
-                        color:#c0c4cc;
-                        cursor:default
-                    }
-                    .el-tabs__content {
-                        overflow:hidden;
-                        position:relative
-                    }
-                    .el-tabs--card>.el-tabs__header {
-                        border-bottom:1px solid #e4e7ed
-                    }
-                    .el-tabs--card>.el-tabs__header .el-tabs__nav-wrap::after {
-                        content:none
-                    }
-                    .el-tabs--card>.el-tabs__header .el-tabs__nav {
-                        border:1px solid #e4e7ed;
-                        border-bottom:none;
-                        border-radius:4px 4px 0 0;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-tabs--card>.el-tabs__header .el-tabs__item .el-icon-close {
-                        position:relative;
-                        font-size:12px;
-                        width:0;
-                        height:14px;
-                        vertical-align:middle;
-                        line-height:15px;
-                        overflow:hidden;
-                        top:-1px;
-                        right:-2px;
-                        -webkit-transform-origin:100% 50%;
-                        transform-origin:100% 50%
-                    }
-                    .el-tabs--card>.el-tabs__header .el-tabs__item {
-                        border-bottom:1px solid transparent;
-                        border-left:1px solid #e4e7ed;
-                        -webkit-transition:color .3s cubic-bezier(.645,.045,.355,1),padding .3s cubic-bezier(.645,.045,.355,1);
-                        transition:color .3s cubic-bezier(.645,.045,.355,1),padding .3s cubic-bezier(.645,.045,.355,1)
-                    }
-                    .el-tabs--card>.el-tabs__header .el-tabs__item:first-child {
-                        border-left:none
-                    }
-                    .el-tabs--card>.el-tabs__header .el-tabs__item.is-closable:hover {
-                        padding-left:13px;
-                        padding-right:13px
-                    }
-                    .el-tabs--card>.el-tabs__header .el-tabs__item.is-closable:hover .el-icon-close {
-                        width:14px
-                    }
-                    .el-tabs--card>.el-tabs__header .el-tabs__item.is-active {
-                        border-bottom-color:#fff
-                    }
-                    .el-tabs--card>.el-tabs__header .el-tabs__item.is-active.is-closable {
-                        padding-left:20px;
-                        padding-right:20px
-                    }
-                    .el-tabs--card>.el-tabs__header .el-tabs__item.is-active.is-closable .el-icon-close {
-                        width:14px
-                    }
-                    .el-tabs--border-card {
-                        background:#fff;
-                        border:1px solid #dcdfe6;
-                        -webkit-box-shadow:0 2px 4px 0 rgba(0,0,0,.12),0 0 6px 0 rgba(0,0,0,.04);
-                        box-shadow:0 2px 4px 0 rgba(0,0,0,.12),0 0 6px 0 rgba(0,0,0,.04)
-                    }
-                    .el-tabs--border-card>.el-tabs__content {
-                        padding:15px
-                    }
-                    .el-tabs--border-card>.el-tabs__header {
-                        background-color:#f5f7fa;
-                        border-bottom:1px solid #e4e7ed;
-                        margin:0
-                    }
-                    .el-tabs--border-card>.el-tabs__header .el-tabs__nav-wrap::after {
-                        content:none
-                    }
-                    .el-tabs--border-card>.el-tabs__header .el-tabs__item {
-                        -webkit-transition:all .3s cubic-bezier(.645,.045,.355,1);
-                        transition:all .3s cubic-bezier(.645,.045,.355,1);
-                        border:1px solid transparent;
-                        margin-top:-1px;
-                        color:#909399
-                    }
-                    .el-tabs--border-card>.el-tabs__header .el-tabs__item+.el-tabs__item,.el-tabs--border-card>.el-tabs__header .el-tabs__item:first-child {
-                        margin-left:-1px
-                    }
-                    .el-col-offset-0,.el-tabs--border-card>.el-tabs__header .is-scrollable .el-tabs__item:first-child {
-                        margin-left:0
-                    }
-                    .el-tabs--border-card>.el-tabs__header .el-tabs__item.is-active {
-                        color:#409eff;
-                        background-color:#fff;
-                        border-right-color:#dcdfe6;
-                        border-left-color:#dcdfe6
-                    }
-                    .el-tabs--border-card>.el-tabs__header .el-tabs__item:not(.is-disabled):hover {
-                        color:#409eff
-                    }
-                    .el-tabs--border-card>.el-tabs__header .el-tabs__item.is-disabled {
-                        color:#c0c4cc
-                    }
-                    .el-tabs--bottom .el-tabs__item.is-bottom:nth-child(2),.el-tabs--bottom .el-tabs__item.is-top:nth-child(2),.el-tabs--top .el-tabs__item.is-bottom:nth-child(2),.el-tabs--top .el-tabs__item.is-top:nth-child(2) {
-                        padding-left:0
-                    }
-                    .el-tabs--bottom .el-tabs__item.is-bottom:last-child,.el-tabs--bottom .el-tabs__item.is-top:last-child,.el-tabs--top .el-tabs__item.is-bottom:last-child,.el-tabs--top .el-tabs__item.is-top:last-child {
-                        padding-right:0
-                    }
-                    .el-cascader-menu:last-child .el-cascader-node,.el-tabs--bottom .el-tabs--left>.el-tabs__header .el-tabs__item:last-child,.el-tabs--bottom .el-tabs--right>.el-tabs__header .el-tabs__item:last-child,.el-tabs--bottom.el-tabs--border-card>.el-tabs__header .el-tabs__item:last-child,.el-tabs--bottom.el-tabs--card>.el-tabs__header .el-tabs__item:last-child,.el-tabs--top .el-tabs--left>.el-tabs__header .el-tabs__item:last-child,.el-tabs--top .el-tabs--right>.el-tabs__header .el-tabs__item:last-child,.el-tabs--top.el-tabs--border-card>.el-tabs__header .el-tabs__item:last-child,.el-tabs--top.el-tabs--card>.el-tabs__header .el-tabs__item:last-child {
-                        padding-right:20px
-                    }
-                    .el-tabs--bottom .el-tabs--left>.el-tabs__header .el-tabs__item:nth-child(2),.el-tabs--bottom .el-tabs--right>.el-tabs__header .el-tabs__item:nth-child(2),.el-tabs--bottom.el-tabs--border-card>.el-tabs__header .el-tabs__item:nth-child(2),.el-tabs--bottom.el-tabs--card>.el-tabs__header .el-tabs__item:nth-child(2),.el-tabs--top .el-tabs--left>.el-tabs__header .el-tabs__item:nth-child(2),.el-tabs--top .el-tabs--right>.el-tabs__header .el-tabs__item:nth-child(2),.el-tabs--top.el-tabs--border-card>.el-tabs__header .el-tabs__item:nth-child(2),.el-tabs--top.el-tabs--card>.el-tabs__header .el-tabs__item:nth-child(2) {
-                        padding-left:20px
-                    }
-                    .el-tabs--bottom .el-tabs__header.is-bottom {
-                        margin-bottom:0;
-                        margin-top:10px
-                    }
-                    .el-tabs--bottom.el-tabs--border-card .el-tabs__header.is-bottom {
-                        border-bottom:0;
-                        border-top:1px solid #dcdfe6
-                    }
-                    .el-tabs--bottom.el-tabs--border-card .el-tabs__nav-wrap.is-bottom {
-                        margin-top:-1px;
-                        margin-bottom:0
-                    }
-                    .el-tabs--bottom.el-tabs--border-card .el-tabs__item.is-bottom:not(.is-active) {
-                        border:1px solid transparent
-                    }
-                    .el-tabs--bottom.el-tabs--border-card .el-tabs__item.is-bottom {
-                        margin:0 -1px -1px
-                    }
-                    .el-tabs--left,.el-tabs--right {
-                        overflow:hidden
-                    }
-                    .el-tabs--left .el-tabs__header.is-left,.el-tabs--left .el-tabs__header.is-right,.el-tabs--left .el-tabs__nav-scroll,.el-tabs--left .el-tabs__nav-wrap.is-left,.el-tabs--left .el-tabs__nav-wrap.is-right,.el-tabs--right .el-tabs__header.is-left,.el-tabs--right .el-tabs__header.is-right,.el-tabs--right .el-tabs__nav-scroll,.el-tabs--right .el-tabs__nav-wrap.is-left,.el-tabs--right .el-tabs__nav-wrap.is-right {
-                        height:100%
-                    }
-                    .el-tabs--left .el-tabs__active-bar.is-left,.el-tabs--left .el-tabs__active-bar.is-right,.el-tabs--right .el-tabs__active-bar.is-left,.el-tabs--right .el-tabs__active-bar.is-right {
-                        top:0;
-                        bottom:auto;
-                        width:2px;
-                        height:auto
-                    }
-                    .el-tabs--left .el-tabs__nav-wrap.is-left,.el-tabs--left .el-tabs__nav-wrap.is-right,.el-tabs--right .el-tabs__nav-wrap.is-left,.el-tabs--right .el-tabs__nav-wrap.is-right {
-                        margin-bottom:0
-                    }
-                    .el-tabs--left .el-tabs__nav-wrap.is-left>.el-tabs__nav-next,.el-tabs--left .el-tabs__nav-wrap.is-left>.el-tabs__nav-prev,.el-tabs--left .el-tabs__nav-wrap.is-right>.el-tabs__nav-next,.el-tabs--left .el-tabs__nav-wrap.is-right>.el-tabs__nav-prev,.el-tabs--right .el-tabs__nav-wrap.is-left>.el-tabs__nav-next,.el-tabs--right .el-tabs__nav-wrap.is-left>.el-tabs__nav-prev,.el-tabs--right .el-tabs__nav-wrap.is-right>.el-tabs__nav-next,.el-tabs--right .el-tabs__nav-wrap.is-right>.el-tabs__nav-prev {
-                        height:30px;
-                        line-height:30px;
-                        width:100%;
-                        text-align:center;
-                        cursor:pointer
-                    }
-                    .el-tabs--left .el-tabs__nav-wrap.is-left>.el-tabs__nav-next i,.el-tabs--left .el-tabs__nav-wrap.is-left>.el-tabs__nav-prev i,.el-tabs--left .el-tabs__nav-wrap.is-right>.el-tabs__nav-next i,.el-tabs--left .el-tabs__nav-wrap.is-right>.el-tabs__nav-prev i,.el-tabs--right .el-tabs__nav-wrap.is-left>.el-tabs__nav-next i,.el-tabs--right .el-tabs__nav-wrap.is-left>.el-tabs__nav-prev i,.el-tabs--right .el-tabs__nav-wrap.is-right>.el-tabs__nav-next i,.el-tabs--right .el-tabs__nav-wrap.is-right>.el-tabs__nav-prev i {
-                        -webkit-transform:rotateZ(90deg);
-                        transform:rotateZ(90deg)
-                    }
-                    .el-tabs--left .el-tabs__nav-wrap.is-left>.el-tabs__nav-prev,.el-tabs--left .el-tabs__nav-wrap.is-right>.el-tabs__nav-prev,.el-tabs--right .el-tabs__nav-wrap.is-left>.el-tabs__nav-prev,.el-tabs--right .el-tabs__nav-wrap.is-right>.el-tabs__nav-prev {
-                        left:auto;
-                        top:0
-                    }
-                    .el-tabs--left .el-tabs__nav-wrap.is-left>.el-tabs__nav-next,.el-tabs--left .el-tabs__nav-wrap.is-right>.el-tabs__nav-next,.el-tabs--right .el-tabs__nav-wrap.is-left>.el-tabs__nav-next,.el-tabs--right .el-tabs__nav-wrap.is-right>.el-tabs__nav-next {
-                        right:auto;
-                        bottom:0
-                    }
-                    .el-tabs--left .el-tabs__active-bar.is-left,.el-tabs--left .el-tabs__nav-wrap.is-left::after {
-                        right:0;
-                        left:auto
-                    }
-                    .el-tabs--left .el-tabs__nav-wrap.is-left.is-scrollable,.el-tabs--left .el-tabs__nav-wrap.is-right.is-scrollable,.el-tabs--right .el-tabs__nav-wrap.is-left.is-scrollable,.el-tabs--right .el-tabs__nav-wrap.is-right.is-scrollable {
-                        padding:30px 0
-                    }
-                    .el-tabs--left .el-tabs__nav-wrap.is-left::after,.el-tabs--left .el-tabs__nav-wrap.is-right::after,.el-tabs--right .el-tabs__nav-wrap.is-left::after,.el-tabs--right .el-tabs__nav-wrap.is-right::after {
-                        height:100%;
-                        width:2px;
-                        bottom:auto;
-                        top:0
-                    }
-                    .el-tabs--left .el-tabs__nav.is-left,.el-tabs--left .el-tabs__nav.is-right,.el-tabs--right .el-tabs__nav.is-left,.el-tabs--right .el-tabs__nav.is-right {
-                        float:none
-                    }
-                    .el-tabs--left .el-tabs__item.is-left,.el-tabs--left .el-tabs__item.is-right,.el-tabs--right .el-tabs__item.is-left,.el-tabs--right .el-tabs__item.is-right {
-                        display:block
-                    }
-                    .el-tabs--left .el-tabs__header.is-left {
-                        float:left;
-                        margin-bottom:0;
-                        margin-right:10px
-                    }
-                    .el-button-group>.el-button:not(:last-child),.el-tabs--left .el-tabs__nav-wrap.is-left {
-                        margin-right:-1px
-                    }
-                    .el-tabs--left .el-tabs__item.is-left {
-                        text-align:right
-                    }
-                    .el-tabs--left.el-tabs--card .el-tabs__item.is-left {
-                        border-left:none;
-                        border-right:1px solid #e4e7ed;
-                        border-bottom:none;
-                        border-top:1px solid #e4e7ed;
-                        text-align:left
-                    }
-                    .el-tabs--left.el-tabs--card .el-tabs__item.is-left:first-child {
-                        border-right:1px solid #e4e7ed;
-                        border-top:none
-                    }
-                    .el-tabs--left.el-tabs--card .el-tabs__item.is-left.is-active {
-                        border:1px solid #e4e7ed;
-                        border-right-color:#fff;
-                        border-left:none;
-                        border-bottom:none
-                    }
-                    .el-tabs--left.el-tabs--card .el-tabs__item.is-left.is-active:first-child {
-                        border-top:none
-                    }
-                    .el-tabs--left.el-tabs--card .el-tabs__item.is-left.is-active:last-child {
-                        border-bottom:none
-                    }
-                    .el-tabs--left.el-tabs--card .el-tabs__nav {
-                        border-radius:4px 0 0 4px;
-                        border-bottom:1px solid #e4e7ed;
-                        border-right:none
-                    }
-                    .el-tabs--left.el-tabs--card .el-tabs__new-tab {
-                        float:none
-                    }
-                    .el-tabs--left.el-tabs--border-card .el-tabs__header.is-left {
-                        border-right:1px solid #dfe4ed
-                    }
-                    .el-tabs--left.el-tabs--border-card .el-tabs__item.is-left {
-                        border:1px solid transparent;
-                        margin:-1px 0 -1px -1px
-                    }
-                    .el-tabs--left.el-tabs--border-card .el-tabs__item.is-left.is-active {
-                        border-color:#d1dbe5 transparent
-                    }
-                    .el-tabs--right .el-tabs__header.is-right {
-                        float:right;
-                        margin-bottom:0;
-                        margin-left:10px
-                    }
-                    .el-tabs--right .el-tabs__nav-wrap.is-right {
-                        margin-left:-1px
-                    }
-                    .el-tabs--right .el-tabs__nav-wrap.is-right::after {
-                        left:0;
-                        right:auto
-                    }
-                    .el-tabs--right .el-tabs__active-bar.is-right {
-                        left:0
-                    }
-                    .el-tabs--right.el-tabs--card .el-tabs__item.is-right {
-                        border-bottom:none;
-                        border-top:1px solid #e4e7ed
-                    }
-                    .el-tabs--right.el-tabs--card .el-tabs__item.is-right:first-child {
-                        border-left:1px solid #e4e7ed;
-                        border-top:none
-                    }
-                    .el-tabs--right.el-tabs--card .el-tabs__item.is-right.is-active {
-                        border:1px solid #e4e7ed;
-                        border-left-color:#fff;
-                        border-right:none;
-                        border-bottom:none
-                    }
-                    .el-tabs--right.el-tabs--card .el-tabs__item.is-right.is-active:first-child {
-                        border-top:none
-                    }
-                    .el-tabs--right.el-tabs--card .el-tabs__item.is-right.is-active:last-child {
-                        border-bottom:none
-                    }
-                    .el-tabs--right.el-tabs--card .el-tabs__nav {
-                        border-radius:0 4px 4px 0;
-                        border-bottom:1px solid #e4e7ed;
-                        border-left:none
-                    }
-                    .el-tabs--right.el-tabs--border-card .el-tabs__header.is-right {
-                        border-left:1px solid #dfe4ed
-                    }
-                    .el-tabs--right.el-tabs--border-card .el-tabs__item.is-right {
-                        border:1px solid transparent;
-                        margin:-1px -1px -1px 0
-                    }
-                    .el-tabs--right.el-tabs--border-card .el-tabs__item.is-right.is-active {
-                        border-color:#d1dbe5 transparent
-                    }
-                    .slideInLeft-transition,.slideInRight-transition {
-                        display:inline-block
-                    }
-                    .slideInRight-enter {
-                        -webkit-animation:slideInRight-enter .3s;
-                        animation:slideInRight-enter .3s
-                    }
-                    .slideInRight-leave {
-                        position:absolute;
-                        left:0;
-                        right:0;
-                        -webkit-animation:slideInRight-leave .3s;
-                        animation:slideInRight-leave .3s
-                    }
-                    .slideInLeft-enter {
-                        -webkit-animation:slideInLeft-enter .3s;
-                        animation:slideInLeft-enter .3s
-                    }
-                    .slideInLeft-leave {
-                        position:absolute;
-                        left:0;
-                        right:0;
-                        -webkit-animation:slideInLeft-leave .3s;
-                        animation:slideInLeft-leave .3s
-                    }
-                    @-webkit-keyframes slideInRight-enter {
-                        0% {
-                        opacity:0;
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(100%);
-                        transform:translateX(100%)
-                    }
-                    to {
-                        opacity:1;
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(0);
-                        transform:translateX(0)
-                    }
-                    }@keyframes slideInRight-enter {
-                        0% {
-                        opacity:0;
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(100%);
-                        transform:translateX(100%)
-                    }
-                    to {
-                        opacity:1;
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(0);
-                        transform:translateX(0)
-                    }
-                    }@-webkit-keyframes slideInRight-leave {
-                        0% {
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(0);
-                        transform:translateX(0);
-                        opacity:1
-                    }
-                    100% {
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(100%);
-                        transform:translateX(100%);
-                        opacity:0
-                    }
-                    }@keyframes slideInRight-leave {
-                        0% {
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(0);
-                        transform:translateX(0);
-                        opacity:1
-                    }
-                    100% {
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(100%);
-                        transform:translateX(100%);
-                        opacity:0
-                    }
-                    }@-webkit-keyframes slideInLeft-enter {
-                        0% {
-                        opacity:0;
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(-100%);
-                        transform:translateX(-100%)
-                    }
-                    to {
-                        opacity:1;
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(0);
-                        transform:translateX(0)
-                    }
-                    }@keyframes slideInLeft-enter {
-                        0% {
-                        opacity:0;
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(-100%);
-                        transform:translateX(-100%)
-                    }
-                    to {
-                        opacity:1;
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(0);
-                        transform:translateX(0)
-                    }
-                    }@-webkit-keyframes slideInLeft-leave {
-                        0% {
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(0);
-                        transform:translateX(0);
-                        opacity:1
-                    }
-                    100% {
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(-100%);
-                        transform:translateX(-100%);
-                        opacity:0
-                    }
-                    }@keyframes slideInLeft-leave {
-                        0% {
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(0);
-                        transform:translateX(0);
-                        opacity:1
-                    }
-                    100% {
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0;
-                        -webkit-transform:translateX(-100%);
-                        transform:translateX(-100%);
-                        opacity:0
-                    }
-                    }.el-tree {
-                        position:relative;
-                        cursor:default;
-                        background:#fff;
-                        color:#606266
-                    }
-                    .el-tree__empty-block {
-                        position:relative;
-                        min-height:60px;
-                        text-align:center;
-                        width:100%;
-                        height:100%
-                    }
-                    .el-tree__empty-text {
-                        position:absolute;
-                        left:50%;
-                        top:50%;
-                        -webkit-transform:translate(-50%,-50%);
-                        transform:translate(-50%,-50%);
-                        color:#909399;
-                        font-size:14px
-                    }
-                    .el-tree__drop-indicator {
-                        position:absolute;
-                        left:0;
-                        right:0;
-                        height:1px;
-                        background-color:#409eff
-                    }
-                    .el-tree-node {
-                        white-space:nowrap;
-                        outline:0
-                    }
-                    .el-tree-node:focus>.el-tree-node__content {
-                        background-color:#f5f7fa
-                    }
-                    .el-tree-node.is-drop-inner>.el-tree-node__content .el-tree-node__label {
-                        background-color:#409eff;
-                        color:#fff
-                    }
-                    .el-tree-node__content:hover,.el-upload-list__item:hover {
-                        background-color:#f5f7fa
-                    }
-                    .el-tree-node__content {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        height:26px;
-                        cursor:pointer
-                    }
-                    .el-tree-node__content>.el-tree-node__expand-icon {
-                        padding:6px
-                    }
-                    .el-tree-node__content>label.el-checkbox {
-                        margin-right:8px
-                    }
-                    .el-tree.is-dragging .el-tree-node__content {
-                        cursor:move
-                    }
-                    .el-tree.is-dragging .el-tree-node__content * {
-                        pointer-events:none
-                    }
-                    .el-tree.is-dragging.is-drop-not-allow .el-tree-node__content {
-                        cursor:not-allowed
-                    }
-                    .el-tree-node__expand-icon {
-                        cursor:pointer;
-                        color:#c0c4cc;
-                        font-size:12px;
-                        -webkit-transform:rotate(0);
-                        transform:rotate(0);
-                        -webkit-transition:-webkit-transform .3s ease-in-out;
-                        transition:-webkit-transform .3s ease-in-out;
-                        transition:transform .3s ease-in-out;
-                        transition:transform .3s ease-in-out,-webkit-transform .3s ease-in-out
-                    }
-                    .el-tree-node__expand-icon.expanded {
-                        -webkit-transform:rotate(90deg);
-                        transform:rotate(90deg)
-                    }
-                    .el-tree-node__expand-icon.is-leaf {
-                        color:transparent;
-                        cursor:default
-                    }
-                    .el-tree-node__label {
-                        font-size:14px
-                    }
-                    .el-tree-node__loading-icon {
-                        margin-right:8px;
-                        font-size:14px;
-                        color:#c0c4cc
-                    }
-                    .el-tree-node>.el-tree-node__children {
-                        overflow:hidden;
-                        background-color:transparent
-                    }
-                    .el-tree-node.is-expanded>.el-tree-node__children {
-                        display:block
-                    }
-                    .el-tree--highlight-current .el-tree-node.is-current>.el-tree-node__content {
-                        background-color:#f0f7ff
-                    }
-                    .el-alert {
-                        width:100%;
-                        padding:8px 16px;
-                        margin:0;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        border-radius:4px;
-                        position:relative;
-                        background-color:#fff;
-                        overflow:hidden;
-                        opacity:1;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        -webkit-transition:opacity .2s;
-                        transition:opacity .2s
-                    }
-                    .el-alert.is-light .el-alert__closebtn {
-                        color:#c0c4cc
-                    }
-                    .el-alert.is-dark .el-alert__closebtn,.el-alert.is-dark .el-alert__description {
-                        color:#fff
-                    }
-                    .el-alert.is-center {
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center
-                    }
-                    .el-alert--success.is-light {
-                        background-color:#f0f9eb;
-                        color:#67c23a
-                    }
-                    .el-alert--success.is-light .el-alert__description {
-                        color:#67c23a
-                    }
-                    .el-alert--success.is-dark {
-                        background-color:#67c23a;
-                        color:#fff
-                    }
-                    .el-alert--info.is-light {
-                        background-color:#f4f4f5;
-                        color:#909399
-                    }
-                    .el-alert--info.is-dark {
-                        background-color:#909399;
-                        color:#fff
-                    }
-                    .el-alert--info .el-alert__description {
-                        color:#909399
-                    }
-                    .el-alert--warning.is-light {
-                        background-color:#fdf6ec;
-                        color:#e6a23c
-                    }
-                    .el-alert--warning.is-light .el-alert__description {
-                        color:#e6a23c
-                    }
-                    .el-alert--warning.is-dark {
-                        background-color:#e6a23c;
-                        color:#fff
-                    }
-                    .el-alert--error.is-light {
-                        background-color:#fef0f0;
-                        color:#f56c6c
-                    }
-                    .el-alert--error.is-light .el-alert__description {
-                        color:#f56c6c
-                    }
-                    .el-alert--error.is-dark {
-                        background-color:#f56c6c;
-                        color:#fff
-                    }
-                    .el-alert__content {
-                        display:table-cell;
-                        padding:0 8px
-                    }
-                    .el-alert__icon {
-                        font-size:16px;
-                        width:16px
-                    }
-                    .el-alert__icon.is-big {
-                        font-size:28px;
-                        width:28px
-                    }
-                    .el-alert__title {
-                        font-size:13px;
-                        line-height:18px
-                    }
-                    .el-alert__title.is-bold {
-                        font-weight:700
-                    }
-                    .el-alert .el-alert__description {
-                        font-size:12px;
-                        margin:5px 0 0
-                    }
-                    .el-alert__closebtn {
-                        font-size:12px;
-                        opacity:1;
-                        position:absolute;
-                        top:12px;
-                        right:15px;
-                        cursor:pointer
-                    }
-                    .el-alert-fade-enter,.el-alert-fade-leave-active,.el-loading-fade-enter,.el-loading-fade-leave-active,.el-notification-fade-leave-active,.el-upload iframe {
-                        opacity:0
-                    }
-                    .el-carousel__arrow--right,.el-notification.right {
-                        right:16px
-                    }
-                    .el-alert__closebtn.is-customed {
-                        font-style:normal;
-                        font-size:13px;
-                        top:9px
-                    }
-                    .el-notification {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        width:330px;
-                        padding:14px 26px 14px 13px;
-                        border-radius:8px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        border:1px solid #ebeef5;
-                        position:fixed;
-                        background-color:#fff;
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1);
-                        -webkit-transition:opacity .3s,left .3s,right .3s,top .4s,bottom .3s,-webkit-transform .3s;
-                        transition:opacity .3s,left .3s,right .3s,top .4s,bottom .3s,-webkit-transform .3s;
-                        transition:opacity .3s,transform .3s,left .3s,right .3s,top .4s,bottom .3s;
-                        transition:opacity .3s,transform .3s,left .3s,right .3s,top .4s,bottom .3s,-webkit-transform .3s;
-                        overflow:hidden
-                    }
-                    .el-notification.left {
-                        left:16px
-                    }
-                    .el-notification__group {
-                        margin-left:13px;
-                        margin-right:8px
-                    }
-                    .el-notification__title {
-                        font-weight:700;
-                        font-size:16px;
-                        color:#303133;
-                        margin:0
-                    }
-                    .el-notification__content {
-                        font-size:14px;
-                        line-height:21px;
-                        margin:6px 0 0;
-                        color:#606266;
-                        text-align:justify
-                    }
-                    .el-notification__content p {
-                        margin:0
-                    }
-                    .el-notification__icon {
-                        height:24px;
-                        width:24px;
-                        font-size:24px
-                    }
-                    .el-notification__closeBtn {
-                        position:absolute;
-                        top:18px;
-                        right:15px;
-                        cursor:pointer;
-                        color:#909399;
-                        font-size:16px
-                    }
-                    .el-notification__closeBtn:hover {
-                        color:#606266
-                    }
-                    .el-notification .el-icon-success {
-                        color:#67c23a
-                    }
-                    .el-notification .el-icon-error {
-                        color:#f56c6c
-                    }
-                    .el-notification .el-icon-info {
-                        color:#909399
-                    }
-                    .el-notification .el-icon-warning {
-                        color:#e6a23c
-                    }
-                    .el-notification-fade-enter.right {
-                        right:0;
-                        -webkit-transform:translateX(100%);
-                        transform:translateX(100%)
-                    }
-                    .el-notification-fade-enter.left {
-                        left:0;
-                        -webkit-transform:translateX(-100%);
-                        transform:translateX(-100%)
-                    }
-                    .el-input-number {
-                        position:relative;
-                        display:inline-block;
-                        width:180px;
-                        line-height:38px
-                    }
-                    .el-input-number .el-input {
-                        display:block
-                    }
-                    .el-input-number .el-input__inner {
-                        -webkit-appearance:none;
-                        padding-left:50px;
-                        padding-right:50px;
-                        text-align:center
-                    }
-                    .el-input-number__decrease,.el-input-number__increase {
-                        position:absolute;
-                        z-index:1;
-                        top:1px;
-                        width:40px;
-                        height:auto;
-                        text-align:center;
-                        background:#f5f7fa;
-                        color:#606266;
-                        cursor:pointer;
-                        font-size:13px
-                    }
-                    .el-input-number__decrease:hover,.el-input-number__increase:hover {
-                        color:#409eff
-                    }
-                    .el-input-number__decrease:hover:not(.is-disabled)~.el-input .el-input__inner:not(.is-disabled),.el-input-number__increase:hover:not(.is-disabled)~.el-input .el-input__inner:not(.is-disabled) {
-                        border-color:#409eff
-                    }
-                    .el-input-number__decrease.is-disabled,.el-input-number__increase.is-disabled {
-                        color:#c0c4cc;
-                        cursor:not-allowed
-                    }
-                    .el-input-number__increase {
-                        right:1px;
-                        border-radius:0 4px 4px 0;
-                        border-left:1px solid #dcdfe6
-                    }
-                    .el-input-number__decrease {
-                        left:1px;
-                        border-radius:4px 0 0 4px;
-                        border-right:1px solid #dcdfe6
-                    }
-                    .el-input-number.is-disabled .el-input-number__decrease,.el-input-number.is-disabled .el-input-number__increase {
-                        border-color:#e4e7ed;
-                        color:#e4e7ed
-                    }
-                    .el-input-number.is-disabled .el-input-number__decrease:hover,.el-input-number.is-disabled .el-input-number__increase:hover {
-                        color:#e4e7ed;
-                        cursor:not-allowed
-                    }
-                    .el-input-number--medium {
-                        width:200px;
-                        line-height:34px
-                    }
-                    .el-input-number--medium .el-input-number__decrease,.el-input-number--medium .el-input-number__increase {
-                        width:36px;
-                        font-size:14px
-                    }
-                    .el-input-number--medium .el-input__inner {
-                        padding-left:43px;
-                        padding-right:43px
-                    }
-                    .el-input-number--small {
-                        width:130px;
-                        line-height:30px
-                    }
-                    .el-input-number--small .el-input-number__decrease,.el-input-number--small .el-input-number__increase {
-                        width:32px;
-                        font-size:13px
-                    }
-                    .el-input-number--small .el-input-number__decrease [class*=el-icon],.el-input-number--small .el-input-number__increase [class*=el-icon] {
-                        -webkit-transform:scale(.9);
-                        transform:scale(.9)
-                    }
-                    .el-input-number--small .el-input__inner {
-                        padding-left:39px;
-                        padding-right:39px
-                    }
-                    .el-input-number--mini {
-                        width:130px;
-                        line-height:26px
-                    }
-                    .el-input-number--mini .el-input-number__decrease,.el-input-number--mini .el-input-number__increase {
-                        width:28px;
-                        font-size:12px
-                    }
-                    .el-input-number--mini .el-input-number__decrease [class*=el-icon],.el-input-number--mini .el-input-number__increase [class*=el-icon] {
-                        -webkit-transform:scale(.8);
-                        transform:scale(.8)
-                    }
-                    .el-input-number--mini .el-input__inner {
-                        padding-left:35px;
-                        padding-right:35px
-                    }
-                    .el-input-number.is-without-controls .el-input__inner {
-                        padding-left:15px;
-                        padding-right:15px
-                    }
-                    .el-input-number.is-controls-right .el-input__inner {
-                        padding-left:15px;
-                        padding-right:50px
-                    }
-                    .el-input-number.is-controls-right .el-input-number__decrease,.el-input-number.is-controls-right .el-input-number__increase {
-                        height:auto;
-                        line-height:19px
-                    }
-                    .el-input-number.is-controls-right .el-input-number__decrease [class*=el-icon],.el-input-number.is-controls-right .el-input-number__increase [class*=el-icon] {
-                        -webkit-transform:scale(.8);
-                        transform:scale(.8)
-                    }
-                    .el-input-number.is-controls-right .el-input-number__increase {
-                        border-radius:0 4px 0 0;
-                        border-bottom:1px solid #dcdfe6
-                    }
-                    .el-input-number.is-controls-right .el-input-number__decrease {
-                        right:1px;
-                        bottom:1px;
-                        top:auto;
-                        left:auto;
-                        border-right:none;
-                        border-left:1px solid #dcdfe6;
-                        border-radius:0 0 4px
-                    }
-                    .el-input-number.is-controls-right[class*=medium] [class*=decrease],.el-input-number.is-controls-right[class*=medium] [class*=increase] {
-                        line-height:17px
-                    }
-                    .el-input-number.is-controls-right[class*=small] [class*=decrease],.el-input-number.is-controls-right[class*=small] [class*=increase] {
-                        line-height:15px
-                    }
-                    .el-input-number.is-controls-right[class*=mini] [class*=decrease],.el-input-number.is-controls-right[class*=mini] [class*=increase] {
-                        line-height:13px
-                    }
                     .el-tooltip:focus:hover,.el-tooltip:focus:not(.focusing) {
                         outline-width:0
                     }
-                    .el-tooltip__popper {
-                        position:absolute;
-                        border-radius:4px;
-                        padding:10px;
-                        z-index:2000;
-                        font-size:12px;
-                        line-height:1.2;
-                        min-width:10px;
-                        word-wrap:break-word
-                    }
-                    .el-tooltip__popper .popper__arrow,.el-tooltip__popper .popper__arrow::after {
-                        position:absolute;
-                        display:block;
-                        width:0;
-                        height:0;
-                        border-color:transparent;
-                        border-style:solid
-                    }
-                    .el-tooltip__popper .popper__arrow {
-                        border-width:6px
-                    }
-                    .el-tooltip__popper .popper__arrow::after {
-                        content:" ";
-                        border-width:5px
-                    }
-                    .el-button-group::after,.el-button-group::before,.el-color-dropdown__main-wrapper::after,.el-link.is-underline:hover:after,.el-page-header__left::after,.el-progress-bar__inner::after,.el-row::after,.el-row::before,.el-slider::after,.el-slider::before,.el-slider__button-wrapper::after,.el-transfer-panel .el-transfer-panel__footer::after,.el-upload-cover::after,.el-upload-list--picture-card .el-upload-list__item-actions::after {
-                        content:""
-                    }
-                    .el-tooltip__popper[x-placement^=top] {
-                        margin-bottom:12px
-                    }
-                    .el-tooltip__popper[x-placement^=top] .popper__arrow {
-                        bottom:-6px;
-                        border-top-color:#303133;
-                        border-bottom-width:0
-                    }
-                    .el-tooltip__popper[x-placement^=top] .popper__arrow::after {
-                        bottom:1px;
-                        margin-left:-5px;
-                        border-top-color:#303133;
-                        border-bottom-width:0
-                    }
-                    .el-tooltip__popper[x-placement^=bottom] {
-                        margin-top:12px
-                    }
-                    .el-tooltip__popper[x-placement^=bottom] .popper__arrow {
-                        top:-6px;
-                        border-top-width:0;
-                        border-bottom-color:#303133
-                    }
-                    .el-tooltip__popper[x-placement^=bottom] .popper__arrow::after {
-                        top:1px;
-                        margin-left:-5px;
-                        border-top-width:0;
-                        border-bottom-color:#303133
-                    }
-                    .el-tooltip__popper[x-placement^=right] {
-                        margin-left:12px
-                    }
-                    .el-tooltip__popper[x-placement^=right] .popper__arrow {
-                        left:-6px;
-                        border-right-color:#303133;
-                        border-left-width:0
-                    }
-                    .el-tooltip__popper[x-placement^=right] .popper__arrow::after {
-                        bottom:-5px;
-                        left:1px;
-                        border-right-color:#303133;
-                        border-left-width:0
-                    }
-                    .el-tooltip__popper[x-placement^=left] {
-                        margin-right:12px
-                    }
-                    .el-tooltip__popper[x-placement^=left] .popper__arrow {
-                        right:-6px;
-                        border-right-width:0;
-                        border-left-color:#303133
-                    }
-                    .el-tooltip__popper[x-placement^=left] .popper__arrow::after {
-                        right:1px;
-                        bottom:-5px;
-                        margin-left:-5px;
-                        border-right-width:0;
-                        border-left-color:#303133
-                    }
-                    .el-tooltip__popper.is-dark {
-                        background:#303133;
-                        color:#fff
-                    }
-                    .el-tooltip__popper.is-light {
-                        background:#fff;
-                        border:1px solid #303133
-                    }
-                    .el-tooltip__popper.is-light[x-placement^=top] .popper__arrow {
-                        border-top-color:#303133
-                    }
-                    .el-tooltip__popper.is-light[x-placement^=top] .popper__arrow::after {
-                        border-top-color:#fff
-                    }
-                    .el-tooltip__popper.is-light[x-placement^=bottom] .popper__arrow {
-                        border-bottom-color:#303133
-                    }
-                    .el-tooltip__popper.is-light[x-placement^=bottom] .popper__arrow::after {
-                        border-bottom-color:#fff
-                    }
-                    .el-tooltip__popper.is-light[x-placement^=left] .popper__arrow {
-                        border-left-color:#303133
-                    }
-                    .el-tooltip__popper.is-light[x-placement^=left] .popper__arrow::after {
-                        border-left-color:#fff
-                    }
-                    .el-tooltip__popper.is-light[x-placement^=right] .popper__arrow {
-                        border-right-color:#303133
-                    }
-                    .el-tooltip__popper.is-light[x-placement^=right] .popper__arrow::after {
-                        border-right-color:#fff
-                    }
-                    .el-slider::after,.el-slider::before {
-                        display:table
-                    }
-                    .el-slider__button-wrapper .el-tooltip,.el-slider__button-wrapper::after {
-                        display:inline-block;
-                        vertical-align:middle
-                    }
-                    .el-slider::after {
-                        clear:both
-                    }
-                    .el-slider__runway {
-                        width:100%;
-                        height:6px;
-                        margin:16px 0;
-                        background-color:#e4e7ed;
-                        border-radius:3px;
-                        position:relative;
-                        cursor:pointer;
-                        vertical-align:middle
-                    }
-                    .el-slider__runway.show-input {
-                        margin-right:160px;
-                        width:auto
-                    }
-                    .el-slider__runway.disabled {
-                        cursor:default
-                    }
-                    .el-slider__runway.disabled .el-slider__bar {
-                        background-color:#c0c4cc
-                    }
-                    .el-slider__runway.disabled .el-slider__button {
-                        border-color:#c0c4cc
-                    }
-                    .el-slider__runway.disabled .el-slider__button-wrapper.dragging,.el-slider__runway.disabled .el-slider__button-wrapper.hover,.el-slider__runway.disabled .el-slider__button-wrapper:hover {
-                        cursor:not-allowed
-                    }
-                    .el-slider__runway.disabled .el-slider__button.dragging,.el-slider__runway.disabled .el-slider__button.hover,.el-slider__runway.disabled .el-slider__button:hover {
-                        -webkit-transform:scale(1);
-                        transform:scale(1);
-                        cursor:not-allowed
-                    }
-                    .el-slider__button-wrapper,.el-slider__stop {
-                        -webkit-transform:translateX(-50%);
-                        position:absolute
-                    }
-                    .el-slider__input {
-                        float:right;
-                        margin-top:3px;
-                        width:130px
-                    }
-                    .el-slider__input.el-input-number--mini {
-                        margin-top:5px
-                    }
-                    .el-slider__input.el-input-number--medium {
-                        margin-top:0
-                    }
-                    .el-slider__input.el-input-number--large {
-                        margin-top:-2px
-                    }
-                    .el-slider__bar {
-                        height:6px;
-                        background-color:#409eff;
-                        border-top-left-radius:3px;
-                        border-bottom-left-radius:3px;
-                        position:absolute
-                    }
-                    .el-slider__button-wrapper {
-                        height:36px;
-                        width:36px;
-                        z-index:1001;
-                        top:-15px;
-                        transform:translateX(-50%);
-                        background-color:transparent;
-                        text-align:center;
-                        -webkit-user-select:none;
-                        -moz-user-select:none;
-                        -ms-user-select:none;
-                        user-select:none;
-                        line-height:normal
-                    }
-                    .el-image-viewer__btn,.el-slider__button,.el-step__icon-inner {
-                        -moz-user-select:none;
-                        -ms-user-select:none
-                    }
-                    .el-slider__button-wrapper::after {
-                        height:100%
-                    }
-                    .el-slider__button-wrapper.hover,.el-slider__button-wrapper:hover {
-                        cursor:-webkit-grab;
-                        cursor:grab
-                    }
-                    .el-slider__button-wrapper.dragging {
-                        cursor:-webkit-grabbing;
-                        cursor:grabbing
-                    }
-                    .el-slider__button {
-                        width:16px;
-                        height:16px;
-                        border:2px solid #409eff;
-                        background-color:#fff;
-                        border-radius:50%;
-                        -webkit-transition:.2s;
-                        transition:.2s;
-                        -webkit-user-select:none;
-                        user-select:none
-                    }
-                    .el-slider__button.dragging,.el-slider__button.hover,.el-slider__button:hover {
-                        -webkit-transform:scale(1.2);
-                        transform:scale(1.2)
-                    }
-                    .el-slider__button.hover,.el-slider__button:hover {
-                        cursor:-webkit-grab;
-                        cursor:grab
-                    }
-                    .el-slider__button.dragging {
-                        cursor:-webkit-grabbing;
-                        cursor:grabbing
-                    }
-                    .el-slider__stop {
-                        height:6px;
-                        width:6px;
-                        border-radius:100%;
-                        background-color:#fff;
-                        transform:translateX(-50%)
-                    }
-                    .el-slider__marks {
-                        top:0;
-                        left:12px;
-                        width:18px;
-                        height:100%
-                    }
-                    .el-slider__marks-text {
-                        position:absolute;
-                        -webkit-transform:translateX(-50%);
-                        transform:translateX(-50%);
-                        font-size:14px;
-                        color:#909399;
-                        margin-top:15px
-                    }
-                    .el-slider.is-vertical {
-                        position:relative
-                    }
-                    .el-slider.is-vertical .el-slider__runway {
-                        width:6px;
-                        height:100%;
-                        margin:0 16px
-                    }
-                    .el-slider.is-vertical .el-slider__bar {
-                        width:6px;
-                        height:auto;
-                        border-radius:0 0 3px 3px
-                    }
-                    .el-slider.is-vertical .el-slider__button-wrapper {
-                        top:auto;
-                        left:-15px;
-                        -webkit-transform:translateY(50%);
-                        transform:translateY(50%)
-                    }
-                    .el-slider.is-vertical .el-slider__stop {
-                        -webkit-transform:translateY(50%);
-                        transform:translateY(50%)
-                    }
-                    .el-slider.is-vertical.el-slider--with-input {
-                        padding-bottom:58px
-                    }
-                    .el-slider.is-vertical.el-slider--with-input .el-slider__input {
-                        overflow:visible;
-                        float:none;
-                        position:absolute;
-                        bottom:22px;
-                        width:36px;
-                        margin-top:15px
-                    }
-                    .el-slider.is-vertical.el-slider--with-input .el-slider__input .el-input__inner {
-                        text-align:center;
-                        padding-left:5px;
-                        padding-right:5px
-                    }
-                    .el-slider.is-vertical.el-slider--with-input .el-slider__input .el-input-number__decrease,.el-slider.is-vertical.el-slider--with-input .el-slider__input .el-input-number__increase {
-                        top:32px;
-                        margin-top:-1px;
-                        border:1px solid #dcdfe6;
-                        line-height:20px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        -webkit-transition:border-color .2s cubic-bezier(.645,.045,.355,1);
-                        transition:border-color .2s cubic-bezier(.645,.045,.355,1)
-                    }
-                    .el-slider.is-vertical.el-slider--with-input .el-slider__input .el-input-number__decrease {
-                        width:18px;
-                        right:18px;
-                        border-bottom-left-radius:4px
-                    }
-                    .el-slider.is-vertical.el-slider--with-input .el-slider__input .el-input-number__increase {
-                        width:19px;
-                        border-bottom-right-radius:4px
-                    }
-                    .el-slider.is-vertical.el-slider--with-input .el-slider__input .el-input-number__increase~.el-input .el-input__inner {
-                        border-bottom-left-radius:0;
-                        border-bottom-right-radius:0
-                    }
-                    .el-slider.is-vertical.el-slider--with-input .el-slider__input:hover .el-input-number__decrease,.el-slider.is-vertical.el-slider--with-input .el-slider__input:hover .el-input-number__increase {
-                        border-color:#c0c4cc
-                    }
-                    .el-slider.is-vertical.el-slider--with-input .el-slider__input:active .el-input-number__decrease,.el-slider.is-vertical.el-slider--with-input .el-slider__input:active .el-input-number__increase {
-                        border-color:#409eff
-                    }
-                    .el-slider.is-vertical .el-slider__marks-text {
-                        margin-top:0;
-                        left:15px;
-                        -webkit-transform:translateY(50%);
-                        transform:translateY(50%)
-                    }
-                    .el-loading-parent--relative {
-                        position:relative!important
-                    }
-                    .el-loading-parent--hidden {
-                        overflow:hidden!important
-                    }
-                    .el-loading-mask {
-                        position:absolute;
-                        z-index:2000;
-                        background-color:rgba(255,255,255,.9);
-                        margin:0;
-                        top:0;
-                        right:0;
-                        bottom:0;
-                        left:0;
-                        -webkit-transition:opacity .3s;
-                        transition:opacity .3s
-                    }
-                    .el-loading-mask.is-fullscreen {
-                        position:fixed
-                    }
-                    .el-loading-mask.is-fullscreen .el-loading-spinner {
-                        margin-top:-25px
-                    }
-                    .el-loading-mask.is-fullscreen .el-loading-spinner .circular {
-                        height:50px;
-                        width:50px
-                    }
-                    .el-loading-spinner {
-                        top:50%;
-                        margin-top:-21px;
-                        width:100%;
-                        text-align:center;
-                        position:absolute
-                    }
-                    .el-col-pull-0,.el-col-pull-1,.el-col-pull-10,.el-col-pull-11,.el-col-pull-12,.el-col-pull-13,.el-col-pull-14,.el-col-pull-15,.el-col-pull-16,.el-col-pull-17,.el-col-pull-18,.el-col-pull-19,.el-col-pull-2,.el-col-pull-20,.el-col-pull-21,.el-col-pull-22,.el-col-pull-23,.el-col-pull-24,.el-col-pull-3,.el-col-pull-4,.el-col-pull-5,.el-col-pull-6,.el-col-pull-7,.el-col-pull-8,.el-col-pull-9,.el-col-push-0,.el-col-push-1,.el-col-push-10,.el-col-push-11,.el-col-push-12,.el-col-push-13,.el-col-push-14,.el-col-push-15,.el-col-push-16,.el-col-push-17,.el-col-push-18,.el-col-push-19,.el-col-push-2,.el-col-push-20,.el-col-push-21,.el-col-push-22,.el-col-push-23,.el-col-push-24,.el-col-push-3,.el-col-push-4,.el-col-push-5,.el-col-push-6,.el-col-push-7,.el-col-push-8,.el-col-push-9,.el-row,.el-upload-dragger,.el-upload-list__item {
-                        position:relative
-                    }
-                    .el-loading-spinner .el-loading-text {
-                        color:#409eff;
-                        margin:3px 0;
-                        font-size:14px
-                    }
-                    .el-loading-spinner .circular {
-                        height:42px;
-                        width:42px;
-                        -webkit-animation:loading-rotate 2s linear infinite;
-                        animation:loading-rotate 2s linear infinite
-                    }
-                    .el-loading-spinner .path {
-                        -webkit-animation:loading-dash 1.5s ease-in-out infinite;
-                        animation:loading-dash 1.5s ease-in-out infinite;
-                        stroke-dasharray:90,150;
-                        stroke-dashoffset:0;
-                        stroke-width:2;
-                        stroke:#409eff;
-                        stroke-linecap:round
-                    }
-                    .el-loading-spinner i {
-                        color:#409eff
-                    }
-                    @-webkit-keyframes loading-rotate {
-                        100% {
-                        -webkit-transform:rotate(360deg);
-                        transform:rotate(360deg)
-                    }
-                    }@keyframes loading-rotate {
-                        100% {
-                        -webkit-transform:rotate(360deg);
-                        transform:rotate(360deg)
-                    }
-                    }@-webkit-keyframes loading-dash {
-                        0% {
-                        stroke-dasharray:1,200;
-                        stroke-dashoffset:0
-                    }
-                    50% {
-                        stroke-dasharray:90,150;
-                        stroke-dashoffset:-40px
-                    }
-                    100% {
-                        stroke-dasharray:90,150;
-                        stroke-dashoffset:-120px
-                    }
-                    }@keyframes loading-dash {
-                        0% {
-                        stroke-dasharray:1,200;
-                        stroke-dashoffset:0
-                    }
-                    50% {
-                        stroke-dasharray:90,150;
-                        stroke-dashoffset:-40px
-                    }
-                    100% {
-                        stroke-dasharray:90,150;
-                        stroke-dashoffset:-120px
-                    }
-                    }.el-row {
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-row::after,.el-row::before {
-                        display:table
-                    }
-                    .el-row::after {
-                        clear:both
-                    }
-                    .el-row--flex {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex
-                    }
-                    .el-col-0,.el-row--flex:after,.el-row--flex:before {
-                        display:none
-                    }
-                    .el-row--flex.is-justify-center {
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center
-                    }
-                    .el-row--flex.is-justify-end {
-                        -webkit-box-pack:end;
-                        -ms-flex-pack:end;
-                        justify-content:flex-end
-                    }
-                    .el-row--flex.is-justify-space-between {
-                        -webkit-box-pack:justify;
-                        -ms-flex-pack:justify;
-                        justify-content:space-between
-                    }
-                    .el-row--flex.is-justify-space-around {
-                        -ms-flex-pack:distribute;
-                        justify-content:space-around
-                    }
-                    .el-row--flex.is-align-top {
-                        -webkit-box-align:start;
-                        -ms-flex-align:start;
-                        align-items:flex-start
-                    }
-                    .el-row--flex.is-align-middle {
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center
-                    }
-                    .el-row--flex.is-align-bottom {
-                        -webkit-box-align:end;
-                        -ms-flex-align:end;
-                        align-items:flex-end
-                    }
-                    [class*=el-col-] {
-                        float:left;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-col-0 {
-                        width:0%
-                    }
-                    .el-col-pull-0 {
-                        right:0
-                    }
-                    .el-col-push-0 {
-                        left:0
-                    }
-                    .el-col-1 {
-                        width:4.16667%
-                    }
-                    .el-col-offset-1 {
-                        margin-left:4.16667%
-                    }
-                    .el-col-pull-1 {
-                        right:4.16667%
-                    }
-                    .el-col-push-1 {
-                        left:4.16667%
-                    }
-                    .el-col-2 {
-                        width:8.33333%
-                    }
-                    .el-col-offset-2 {
-                        margin-left:8.33333%
-                    }
-                    .el-col-pull-2 {
-                        right:8.33333%
-                    }
-                    .el-col-push-2 {
-                        left:8.33333%
-                    }
-                    .el-col-3 {
-                        width:12.5%
-                    }
-                    .el-col-offset-3 {
-                        margin-left:12.5%
-                    }
-                    .el-col-pull-3 {
-                        right:12.5%
-                    }
-                    .el-col-push-3 {
-                        left:12.5%
-                    }
-                    .el-col-4 {
-                        width:16.66667%
-                    }
-                    .el-col-offset-4 {
-                        margin-left:16.66667%
-                    }
-                    .el-col-pull-4 {
-                        right:16.66667%
-                    }
-                    .el-col-push-4 {
-                        left:16.66667%
-                    }
-                    .el-col-5 {
-                        width:20.83333%
-                    }
-                    .el-col-offset-5 {
-                        margin-left:20.83333%
-                    }
-                    .el-col-pull-5 {
-                        right:20.83333%
-                    }
-                    .el-col-push-5 {
-                        left:20.83333%
-                    }
-                    .el-col-6 {
-                        width:25%
-                    }
-                    .el-col-offset-6 {
-                        margin-left:25%
-                    }
-                    .el-col-pull-6 {
-                        right:25%
-                    }
-                    .el-col-push-6 {
-                        left:25%
-                    }
-                    .el-col-7 {
-                        width:29.16667%
-                    }
-                    .el-col-offset-7 {
-                        margin-left:29.16667%
-                    }
-                    .el-col-pull-7 {
-                        right:29.16667%
-                    }
-                    .el-col-push-7 {
-                        left:29.16667%
-                    }
-                    .el-col-8 {
-                        width:33.33333%
-                    }
-                    .el-col-offset-8 {
-                        margin-left:33.33333%
-                    }
-                    .el-col-pull-8 {
-                        right:33.33333%
-                    }
-                    .el-col-push-8 {
-                        left:33.33333%
-                    }
-                    .el-col-9 {
-                        width:37.5%
-                    }
-                    .el-col-offset-9 {
-                        margin-left:37.5%
-                    }
-                    .el-col-pull-9 {
-                        right:37.5%
-                    }
-                    .el-col-push-9 {
-                        left:37.5%
-                    }
-                    .el-col-10 {
-                        width:41.66667%
-                    }
-                    .el-col-offset-10 {
-                        margin-left:41.66667%
-                    }
-                    .el-col-pull-10 {
-                        right:41.66667%
-                    }
-                    .el-col-push-10 {
-                        left:41.66667%
-                    }
-                    .el-col-11 {
-                        width:45.83333%
-                    }
-                    .el-col-offset-11 {
-                        margin-left:45.83333%
-                    }
-                    .el-col-pull-11 {
-                        right:45.83333%
-                    }
-                    .el-col-push-11 {
-                        left:45.83333%
-                    }
-                    .el-col-12 {
-                        width:50%
-                    }
-                    .el-col-offset-12 {
-                        margin-left:50%
-                    }
-                    .el-col-pull-12 {
-                        right:50%
-                    }
-                    .el-col-push-12 {
-                        left:50%
-                    }
-                    .el-col-13 {
-                        width:54.16667%
-                    }
-                    .el-col-offset-13 {
-                        margin-left:54.16667%
-                    }
-                    .el-col-pull-13 {
-                        right:54.16667%
-                    }
-                    .el-col-push-13 {
-                        left:54.16667%
-                    }
-                    .el-col-14 {
-                        width:58.33333%
-                    }
-                    .el-col-offset-14 {
-                        margin-left:58.33333%
-                    }
-                    .el-col-pull-14 {
-                        right:58.33333%
-                    }
-                    .el-col-push-14 {
-                        left:58.33333%
-                    }
-                    .el-col-15 {
-                        width:62.5%
-                    }
-                    .el-col-offset-15 {
-                        margin-left:62.5%
-                    }
-                    .el-col-pull-15 {
-                        right:62.5%
-                    }
-                    .el-col-push-15 {
-                        left:62.5%
-                    }
-                    .el-col-16 {
-                        width:66.66667%
-                    }
-                    .el-col-offset-16 {
-                        margin-left:66.66667%
-                    }
-                    .el-col-pull-16 {
-                        right:66.66667%
-                    }
-                    .el-col-push-16 {
-                        left:66.66667%
-                    }
-                    .el-col-17 {
-                        width:70.83333%
-                    }
-                    .el-col-offset-17 {
-                        margin-left:70.83333%
-                    }
-                    .el-col-pull-17 {
-                        right:70.83333%
-                    }
-                    .el-col-push-17 {
-                        left:70.83333%
-                    }
-                    .el-col-18 {
-                        width:75%
-                    }
-                    .el-col-offset-18 {
-                        margin-left:75%
-                    }
-                    .el-col-pull-18 {
-                        right:75%
-                    }
-                    .el-col-push-18 {
-                        left:75%
-                    }
-                    .el-col-19 {
-                        width:79.16667%
-                    }
-                    .el-col-offset-19 {
-                        margin-left:79.16667%
-                    }
-                    .el-col-pull-19 {
-                        right:79.16667%
-                    }
-                    .el-col-push-19 {
-                        left:79.16667%
-                    }
-                    .el-col-20 {
-                        width:83.33333%
-                    }
-                    .el-col-offset-20 {
-                        margin-left:83.33333%
-                    }
-                    .el-col-pull-20 {
-                        right:83.33333%
-                    }
-                    .el-col-push-20 {
-                        left:83.33333%
-                    }
-                    .el-col-21 {
-                        width:87.5%
-                    }
-                    .el-col-offset-21 {
-                        margin-left:87.5%
-                    }
-                    .el-col-pull-21 {
-                        right:87.5%
-                    }
-                    .el-col-push-21 {
-                        left:87.5%
-                    }
-                    .el-col-22 {
-                        width:91.66667%
-                    }
-                    .el-col-offset-22 {
-                        margin-left:91.66667%
-                    }
-                    .el-col-pull-22 {
-                        right:91.66667%
-                    }
-                    .el-col-push-22 {
-                        left:91.66667%
-                    }
-                    .el-col-23 {
-                        width:95.83333%
-                    }
-                    .el-col-offset-23 {
-                        margin-left:95.83333%
-                    }
-                    .el-col-pull-23 {
-                        right:95.83333%
-                    }
-                    .el-col-push-23 {
-                        left:95.83333%
-                    }
-                    .el-col-24 {
-                        width:100%
-                    }
-                    .el-col-offset-24 {
-                        margin-left:100%
-                    }
-                    .el-col-pull-24 {
-                        right:100%
-                    }
-                    .el-col-push-24 {
-                        left:100%
-                    }
-                    @media only screen and (max-width:767px) {
-                        .el-col-xs-0 {
-                        display:none;
-                        width:0%
-                    }
-                    .el-col-xs-offset-0 {
-                        margin-left:0
-                    }
-                    .el-col-xs-pull-0 {
-                        position:relative;
-                        right:0
-                    }
-                    .el-col-xs-push-0 {
-                        position:relative;
-                        left:0
-                    }
-                    .el-col-xs-1 {
-                        width:4.16667%
-                    }
-                    .el-col-xs-offset-1 {
-                        margin-left:4.16667%
-                    }
-                    .el-col-xs-pull-1 {
-                        position:relative;
-                        right:4.16667%
-                    }
-                    .el-col-xs-push-1 {
-                        position:relative;
-                        left:4.16667%
-                    }
-                    .el-col-xs-2 {
-                        width:8.33333%
-                    }
-                    .el-col-xs-offset-2 {
-                        margin-left:8.33333%
-                    }
-                    .el-col-xs-pull-2 {
-                        position:relative;
-                        right:8.33333%
-                    }
-                    .el-col-xs-push-2 {
-                        position:relative;
-                        left:8.33333%
-                    }
-                    .el-col-xs-3 {
-                        width:12.5%
-                    }
-                    .el-col-xs-offset-3 {
-                        margin-left:12.5%
-                    }
-                    .el-col-xs-pull-3 {
-                        position:relative;
-                        right:12.5%
-                    }
-                    .el-col-xs-push-3 {
-                        position:relative;
-                        left:12.5%
-                    }
-                    .el-col-xs-4 {
-                        width:16.66667%
-                    }
-                    .el-col-xs-offset-4 {
-                        margin-left:16.66667%
-                    }
-                    .el-col-xs-pull-4 {
-                        position:relative;
-                        right:16.66667%
-                    }
-                    .el-col-xs-push-4 {
-                        position:relative;
-                        left:16.66667%
-                    }
-                    .el-col-xs-5 {
-                        width:20.83333%
-                    }
-                    .el-col-xs-offset-5 {
-                        margin-left:20.83333%
-                    }
-                    .el-col-xs-pull-5 {
-                        position:relative;
-                        right:20.83333%
-                    }
-                    .el-col-xs-push-5 {
-                        position:relative;
-                        left:20.83333%
-                    }
-                    .el-col-xs-6 {
-                        width:25%
-                    }
-                    .el-col-xs-offset-6 {
-                        margin-left:25%
-                    }
-                    .el-col-xs-pull-6 {
-                        position:relative;
-                        right:25%
-                    }
-                    .el-col-xs-push-6 {
-                        position:relative;
-                        left:25%
-                    }
-                    .el-col-xs-7 {
-                        width:29.16667%
-                    }
-                    .el-col-xs-offset-7 {
-                        margin-left:29.16667%
-                    }
-                    .el-col-xs-pull-7 {
-                        position:relative;
-                        right:29.16667%
-                    }
-                    .el-col-xs-push-7 {
-                        position:relative;
-                        left:29.16667%
-                    }
-                    .el-col-xs-8 {
-                        width:33.33333%
-                    }
-                    .el-col-xs-offset-8 {
-                        margin-left:33.33333%
-                    }
-                    .el-col-xs-pull-8 {
-                        position:relative;
-                        right:33.33333%
-                    }
-                    .el-col-xs-push-8 {
-                        position:relative;
-                        left:33.33333%
-                    }
-                    .el-col-xs-9 {
-                        width:37.5%
-                    }
-                    .el-col-xs-offset-9 {
-                        margin-left:37.5%
-                    }
-                    .el-col-xs-pull-9 {
-                        position:relative;
-                        right:37.5%
-                    }
-                    .el-col-xs-push-9 {
-                        position:relative;
-                        left:37.5%
-                    }
-                    .el-col-xs-10 {
-                        width:41.66667%
-                    }
-                    .el-col-xs-offset-10 {
-                        margin-left:41.66667%
-                    }
-                    .el-col-xs-pull-10 {
-                        position:relative;
-                        right:41.66667%
-                    }
-                    .el-col-xs-push-10 {
-                        position:relative;
-                        left:41.66667%
-                    }
-                    .el-col-xs-11 {
-                        width:45.83333%
-                    }
-                    .el-col-xs-offset-11 {
-                        margin-left:45.83333%
-                    }
-                    .el-col-xs-pull-11 {
-                        position:relative;
-                        right:45.83333%
-                    }
-                    .el-col-xs-push-11 {
-                        position:relative;
-                        left:45.83333%
-                    }
-                    .el-col-xs-12 {
-                        width:50%
-                    }
-                    .el-col-xs-offset-12 {
-                        margin-left:50%
-                    }
-                    .el-col-xs-pull-12 {
-                        position:relative;
-                        right:50%
-                    }
-                    .el-col-xs-push-12 {
-                        position:relative;
-                        left:50%
-                    }
-                    .el-col-xs-13 {
-                        width:54.16667%
-                    }
-                    .el-col-xs-offset-13 {
-                        margin-left:54.16667%
-                    }
-                    .el-col-xs-pull-13 {
-                        position:relative;
-                        right:54.16667%
-                    }
-                    .el-col-xs-push-13 {
-                        position:relative;
-                        left:54.16667%
-                    }
-                    .el-col-xs-14 {
-                        width:58.33333%
-                    }
-                    .el-col-xs-offset-14 {
-                        margin-left:58.33333%
-                    }
-                    .el-col-xs-pull-14 {
-                        position:relative;
-                        right:58.33333%
-                    }
-                    .el-col-xs-push-14 {
-                        position:relative;
-                        left:58.33333%
-                    }
-                    .el-col-xs-15 {
-                        width:62.5%
-                    }
-                    .el-col-xs-offset-15 {
-                        margin-left:62.5%
-                    }
-                    .el-col-xs-pull-15 {
-                        position:relative;
-                        right:62.5%
-                    }
-                    .el-col-xs-push-15 {
-                        position:relative;
-                        left:62.5%
-                    }
-                    .el-col-xs-16 {
-                        width:66.66667%
-                    }
-                    .el-col-xs-offset-16 {
-                        margin-left:66.66667%
-                    }
-                    .el-col-xs-pull-16 {
-                        position:relative;
-                        right:66.66667%
-                    }
-                    .el-col-xs-push-16 {
-                        position:relative;
-                        left:66.66667%
-                    }
-                    .el-col-xs-17 {
-                        width:70.83333%
-                    }
-                    .el-col-xs-offset-17 {
-                        margin-left:70.83333%
-                    }
-                    .el-col-xs-pull-17 {
-                        position:relative;
-                        right:70.83333%
-                    }
-                    .el-col-xs-push-17 {
-                        position:relative;
-                        left:70.83333%
-                    }
-                    .el-col-xs-18 {
-                        width:75%
-                    }
-                    .el-col-xs-offset-18 {
-                        margin-left:75%
-                    }
-                    .el-col-xs-pull-18 {
-                        position:relative;
-                        right:75%
-                    }
-                    .el-col-xs-push-18 {
-                        position:relative;
-                        left:75%
-                    }
-                    .el-col-xs-19 {
-                        width:79.16667%
-                    }
-                    .el-col-xs-offset-19 {
-                        margin-left:79.16667%
-                    }
-                    .el-col-xs-pull-19 {
-                        position:relative;
-                        right:79.16667%
-                    }
-                    .el-col-xs-push-19 {
-                        position:relative;
-                        left:79.16667%
-                    }
-                    .el-col-xs-20 {
-                        width:83.33333%
-                    }
-                    .el-col-xs-offset-20 {
-                        margin-left:83.33333%
-                    }
-                    .el-col-xs-pull-20 {
-                        position:relative;
-                        right:83.33333%
-                    }
-                    .el-col-xs-push-20 {
-                        position:relative;
-                        left:83.33333%
-                    }
-                    .el-col-xs-21 {
-                        width:87.5%
-                    }
-                    .el-col-xs-offset-21 {
-                        margin-left:87.5%
-                    }
-                    .el-col-xs-pull-21 {
-                        position:relative;
-                        right:87.5%
-                    }
-                    .el-col-xs-push-21 {
-                        position:relative;
-                        left:87.5%
-                    }
-                    .el-col-xs-22 {
-                        width:91.66667%
-                    }
-                    .el-col-xs-offset-22 {
-                        margin-left:91.66667%
-                    }
-                    .el-col-xs-pull-22 {
-                        position:relative;
-                        right:91.66667%
-                    }
-                    .el-col-xs-push-22 {
-                        position:relative;
-                        left:91.66667%
-                    }
-                    .el-col-xs-23 {
-                        width:95.83333%
-                    }
-                    .el-col-xs-offset-23 {
-                        margin-left:95.83333%
-                    }
-                    .el-col-xs-pull-23 {
-                        position:relative;
-                        right:95.83333%
-                    }
-                    .el-col-xs-push-23 {
-                        position:relative;
-                        left:95.83333%
-                    }
-                    .el-col-xs-24 {
-                        width:100%
-                    }
-                    .el-col-xs-offset-24 {
-                        margin-left:100%
-                    }
-                    .el-col-xs-pull-24 {
-                        position:relative;
-                        right:100%
-                    }
-                    .el-col-xs-push-24 {
-                        position:relative;
-                        left:100%
-                    }
-                    }@media only screen and (min-width:768px) {
-                        .el-col-sm-0 {
-                        display:none;
-                        width:0%
-                    }
-                    .el-col-sm-offset-0 {
-                        margin-left:0
-                    }
-                    .el-col-sm-pull-0 {
-                        position:relative;
-                        right:0
-                    }
-                    .el-col-sm-push-0 {
-                        position:relative;
-                        left:0
-                    }
-                    .el-col-sm-1 {
-                        width:4.16667%
-                    }
-                    .el-col-sm-offset-1 {
-                        margin-left:4.16667%
-                    }
-                    .el-col-sm-pull-1 {
-                        position:relative;
-                        right:4.16667%
-                    }
-                    .el-col-sm-push-1 {
-                        position:relative;
-                        left:4.16667%
-                    }
-                    .el-col-sm-2 {
-                        width:8.33333%
-                    }
-                    .el-col-sm-offset-2 {
-                        margin-left:8.33333%
-                    }
-                    .el-col-sm-pull-2 {
-                        position:relative;
-                        right:8.33333%
-                    }
-                    .el-col-sm-push-2 {
-                        position:relative;
-                        left:8.33333%
-                    }
-                    .el-col-sm-3 {
-                        width:12.5%
-                    }
-                    .el-col-sm-offset-3 {
-                        margin-left:12.5%
-                    }
-                    .el-col-sm-pull-3 {
-                        position:relative;
-                        right:12.5%
-                    }
-                    .el-col-sm-push-3 {
-                        position:relative;
-                        left:12.5%
-                    }
-                    .el-col-sm-4 {
-                        width:16.66667%
-                    }
-                    .el-col-sm-offset-4 {
-                        margin-left:16.66667%
-                    }
-                    .el-col-sm-pull-4 {
-                        position:relative;
-                        right:16.66667%
-                    }
-                    .el-col-sm-push-4 {
-                        position:relative;
-                        left:16.66667%
-                    }
-                    .el-col-sm-5 {
-                        width:20.83333%
-                    }
-                    .el-col-sm-offset-5 {
-                        margin-left:20.83333%
-                    }
-                    .el-col-sm-pull-5 {
-                        position:relative;
-                        right:20.83333%
-                    }
-                    .el-col-sm-push-5 {
-                        position:relative;
-                        left:20.83333%
-                    }
-                    .el-col-sm-6 {
-                        width:25%
-                    }
-                    .el-col-sm-offset-6 {
-                        margin-left:25%
-                    }
-                    .el-col-sm-pull-6 {
-                        position:relative;
-                        right:25%
-                    }
-                    .el-col-sm-push-6 {
-                        position:relative;
-                        left:25%
-                    }
-                    .el-col-sm-7 {
-                        width:29.16667%
-                    }
-                    .el-col-sm-offset-7 {
-                        margin-left:29.16667%
-                    }
-                    .el-col-sm-pull-7 {
-                        position:relative;
-                        right:29.16667%
-                    }
-                    .el-col-sm-push-7 {
-                        position:relative;
-                        left:29.16667%
-                    }
-                    .el-col-sm-8 {
-                        width:33.33333%
-                    }
-                    .el-col-sm-offset-8 {
-                        margin-left:33.33333%
-                    }
-                    .el-col-sm-pull-8 {
-                        position:relative;
-                        right:33.33333%
-                    }
-                    .el-col-sm-push-8 {
-                        position:relative;
-                        left:33.33333%
-                    }
-                    .el-col-sm-9 {
-                        width:37.5%
-                    }
-                    .el-col-sm-offset-9 {
-                        margin-left:37.5%
-                    }
-                    .el-col-sm-pull-9 {
-                        position:relative;
-                        right:37.5%
-                    }
-                    .el-col-sm-push-9 {
-                        position:relative;
-                        left:37.5%
-                    }
-                    .el-col-sm-10 {
-                        width:41.66667%
-                    }
-                    .el-col-sm-offset-10 {
-                        margin-left:41.66667%
-                    }
-                    .el-col-sm-pull-10 {
-                        position:relative;
-                        right:41.66667%
-                    }
-                    .el-col-sm-push-10 {
-                        position:relative;
-                        left:41.66667%
-                    }
-                    .el-col-sm-11 {
-                        width:45.83333%
-                    }
-                    .el-col-sm-offset-11 {
-                        margin-left:45.83333%
-                    }
-                    .el-col-sm-pull-11 {
-                        position:relative;
-                        right:45.83333%
-                    }
-                    .el-col-sm-push-11 {
-                        position:relative;
-                        left:45.83333%
-                    }
-                    .el-col-sm-12 {
-                        width:50%
-                    }
-                    .el-col-sm-offset-12 {
-                        margin-left:50%
-                    }
-                    .el-col-sm-pull-12 {
-                        position:relative;
-                        right:50%
-                    }
-                    .el-col-sm-push-12 {
-                        position:relative;
-                        left:50%
-                    }
-                    .el-col-sm-13 {
-                        width:54.16667%
-                    }
-                    .el-col-sm-offset-13 {
-                        margin-left:54.16667%
-                    }
-                    .el-col-sm-pull-13 {
-                        position:relative;
-                        right:54.16667%
-                    }
-                    .el-col-sm-push-13 {
-                        position:relative;
-                        left:54.16667%
-                    }
-                    .el-col-sm-14 {
-                        width:58.33333%
-                    }
-                    .el-col-sm-offset-14 {
-                        margin-left:58.33333%
-                    }
-                    .el-col-sm-pull-14 {
-                        position:relative;
-                        right:58.33333%
-                    }
-                    .el-col-sm-push-14 {
-                        position:relative;
-                        left:58.33333%
-                    }
-                    .el-col-sm-15 {
-                        width:62.5%
-                    }
-                    .el-col-sm-offset-15 {
-                        margin-left:62.5%
-                    }
-                    .el-col-sm-pull-15 {
-                        position:relative;
-                        right:62.5%
-                    }
-                    .el-col-sm-push-15 {
-                        position:relative;
-                        left:62.5%
-                    }
-                    .el-col-sm-16 {
-                        width:66.66667%
-                    }
-                    .el-col-sm-offset-16 {
-                        margin-left:66.66667%
-                    }
-                    .el-col-sm-pull-16 {
-                        position:relative;
-                        right:66.66667%
-                    }
-                    .el-col-sm-push-16 {
-                        position:relative;
-                        left:66.66667%
-                    }
-                    .el-col-sm-17 {
-                        width:70.83333%
-                    }
-                    .el-col-sm-offset-17 {
-                        margin-left:70.83333%
-                    }
-                    .el-col-sm-pull-17 {
-                        position:relative;
-                        right:70.83333%
-                    }
-                    .el-col-sm-push-17 {
-                        position:relative;
-                        left:70.83333%
-                    }
-                    .el-col-sm-18 {
-                        width:75%
-                    }
-                    .el-col-sm-offset-18 {
-                        margin-left:75%
-                    }
-                    .el-col-sm-pull-18 {
-                        position:relative;
-                        right:75%
-                    }
-                    .el-col-sm-push-18 {
-                        position:relative;
-                        left:75%
-                    }
-                    .el-col-sm-19 {
-                        width:79.16667%
-                    }
-                    .el-col-sm-offset-19 {
-                        margin-left:79.16667%
-                    }
-                    .el-col-sm-pull-19 {
-                        position:relative;
-                        right:79.16667%
-                    }
-                    .el-col-sm-push-19 {
-                        position:relative;
-                        left:79.16667%
-                    }
-                    .el-col-sm-20 {
-                        width:83.33333%
-                    }
-                    .el-col-sm-offset-20 {
-                        margin-left:83.33333%
-                    }
-                    .el-col-sm-pull-20 {
-                        position:relative;
-                        right:83.33333%
-                    }
-                    .el-col-sm-push-20 {
-                        position:relative;
-                        left:83.33333%
-                    }
-                    .el-col-sm-21 {
-                        width:87.5%
-                    }
-                    .el-col-sm-offset-21 {
-                        margin-left:87.5%
-                    }
-                    .el-col-sm-pull-21 {
-                        position:relative;
-                        right:87.5%
-                    }
-                    .el-col-sm-push-21 {
-                        position:relative;
-                        left:87.5%
-                    }
-                    .el-col-sm-22 {
-                        width:91.66667%
-                    }
-                    .el-col-sm-offset-22 {
-                        margin-left:91.66667%
-                    }
-                    .el-col-sm-pull-22 {
-                        position:relative;
-                        right:91.66667%
-                    }
-                    .el-col-sm-push-22 {
-                        position:relative;
-                        left:91.66667%
-                    }
-                    .el-col-sm-23 {
-                        width:95.83333%
-                    }
-                    .el-col-sm-offset-23 {
-                        margin-left:95.83333%
-                    }
-                    .el-col-sm-pull-23 {
-                        position:relative;
-                        right:95.83333%
-                    }
-                    .el-col-sm-push-23 {
-                        position:relative;
-                        left:95.83333%
-                    }
-                    .el-col-sm-24 {
-                        width:100%
-                    }
-                    .el-col-sm-offset-24 {
-                        margin-left:100%
-                    }
-                    .el-col-sm-pull-24 {
-                        position:relative;
-                        right:100%
-                    }
-                    .el-col-sm-push-24 {
-                        position:relative;
-                        left:100%
-                    }
-                    }@media only screen and (min-width:992px) {
-                        .el-col-md-0 {
-                        display:none;
-                        width:0%
-                    }
-                    .el-col-md-offset-0 {
-                        margin-left:0
-                    }
-                    .el-col-md-pull-0 {
-                        position:relative;
-                        right:0
-                    }
-                    .el-col-md-push-0 {
-                        position:relative;
-                        left:0
-                    }
-                    .el-col-md-1 {
-                        width:4.16667%
-                    }
-                    .el-col-md-offset-1 {
-                        margin-left:4.16667%
-                    }
-                    .el-col-md-pull-1 {
-                        position:relative;
-                        right:4.16667%
-                    }
-                    .el-col-md-push-1 {
-                        position:relative;
-                        left:4.16667%
-                    }
-                    .el-col-md-2 {
-                        width:8.33333%
-                    }
-                    .el-col-md-offset-2 {
-                        margin-left:8.33333%
-                    }
-                    .el-col-md-pull-2 {
-                        position:relative;
-                        right:8.33333%
-                    }
-                    .el-col-md-push-2 {
-                        position:relative;
-                        left:8.33333%
-                    }
-                    .el-col-md-3 {
-                        width:12.5%
-                    }
-                    .el-col-md-offset-3 {
-                        margin-left:12.5%
-                    }
-                    .el-col-md-pull-3 {
-                        position:relative;
-                        right:12.5%
-                    }
-                    .el-col-md-push-3 {
-                        position:relative;
-                        left:12.5%
-                    }
-                    .el-col-md-4 {
-                        width:16.66667%
-                    }
-                    .el-col-md-offset-4 {
-                        margin-left:16.66667%
-                    }
-                    .el-col-md-pull-4 {
-                        position:relative;
-                        right:16.66667%
-                    }
-                    .el-col-md-push-4 {
-                        position:relative;
-                        left:16.66667%
-                    }
-                    .el-col-md-5 {
-                        width:20.83333%
-                    }
-                    .el-col-md-offset-5 {
-                        margin-left:20.83333%
-                    }
-                    .el-col-md-pull-5 {
-                        position:relative;
-                        right:20.83333%
-                    }
-                    .el-col-md-push-5 {
-                        position:relative;
-                        left:20.83333%
-                    }
-                    .el-col-md-6 {
-                        width:25%
-                    }
-                    .el-col-md-offset-6 {
-                        margin-left:25%
-                    }
-                    .el-col-md-pull-6 {
-                        position:relative;
-                        right:25%
-                    }
-                    .el-col-md-push-6 {
-                        position:relative;
-                        left:25%
-                    }
-                    .el-col-md-7 {
-                        width:29.16667%
-                    }
-                    .el-col-md-offset-7 {
-                        margin-left:29.16667%
-                    }
-                    .el-col-md-pull-7 {
-                        position:relative;
-                        right:29.16667%
-                    }
-                    .el-col-md-push-7 {
-                        position:relative;
-                        left:29.16667%
-                    }
-                    .el-col-md-8 {
-                        width:33.33333%
-                    }
-                    .el-col-md-offset-8 {
-                        margin-left:33.33333%
-                    }
-                    .el-col-md-pull-8 {
-                        position:relative;
-                        right:33.33333%
-                    }
-                    .el-col-md-push-8 {
-                        position:relative;
-                        left:33.33333%
-                    }
-                    .el-col-md-9 {
-                        width:37.5%
-                    }
-                    .el-col-md-offset-9 {
-                        margin-left:37.5%
-                    }
-                    .el-col-md-pull-9 {
-                        position:relative;
-                        right:37.5%
-                    }
-                    .el-col-md-push-9 {
-                        position:relative;
-                        left:37.5%
-                    }
-                    .el-col-md-10 {
-                        width:41.66667%
-                    }
-                    .el-col-md-offset-10 {
-                        margin-left:41.66667%
-                    }
-                    .el-col-md-pull-10 {
-                        position:relative;
-                        right:41.66667%
-                    }
-                    .el-col-md-push-10 {
-                        position:relative;
-                        left:41.66667%
-                    }
-                    .el-col-md-11 {
-                        width:45.83333%
-                    }
-                    .el-col-md-offset-11 {
-                        margin-left:45.83333%
-                    }
-                    .el-col-md-pull-11 {
-                        position:relative;
-                        right:45.83333%
-                    }
-                    .el-col-md-push-11 {
-                        position:relative;
-                        left:45.83333%
-                    }
-                    .el-col-md-12 {
-                        width:50%
-                    }
-                    .el-col-md-offset-12 {
-                        margin-left:50%
-                    }
-                    .el-col-md-pull-12 {
-                        position:relative;
-                        right:50%
-                    }
-                    .el-col-md-push-12 {
-                        position:relative;
-                        left:50%
-                    }
-                    .el-col-md-13 {
-                        width:54.16667%
-                    }
-                    .el-col-md-offset-13 {
-                        margin-left:54.16667%
-                    }
-                    .el-col-md-pull-13 {
-                        position:relative;
-                        right:54.16667%
-                    }
-                    .el-col-md-push-13 {
-                        position:relative;
-                        left:54.16667%
-                    }
-                    .el-col-md-14 {
-                        width:58.33333%
-                    }
-                    .el-col-md-offset-14 {
-                        margin-left:58.33333%
-                    }
-                    .el-col-md-pull-14 {
-                        position:relative;
-                        right:58.33333%
-                    }
-                    .el-col-md-push-14 {
-                        position:relative;
-                        left:58.33333%
-                    }
-                    .el-col-md-15 {
-                        width:62.5%
-                    }
-                    .el-col-md-offset-15 {
-                        margin-left:62.5%
-                    }
-                    .el-col-md-pull-15 {
-                        position:relative;
-                        right:62.5%
-                    }
-                    .el-col-md-push-15 {
-                        position:relative;
-                        left:62.5%
-                    }
-                    .el-col-md-16 {
-                        width:66.66667%
-                    }
-                    .el-col-md-offset-16 {
-                        margin-left:66.66667%
-                    }
-                    .el-col-md-pull-16 {
-                        position:relative;
-                        right:66.66667%
-                    }
-                    .el-col-md-push-16 {
-                        position:relative;
-                        left:66.66667%
-                    }
-                    .el-col-md-17 {
-                        width:70.83333%
-                    }
-                    .el-col-md-offset-17 {
-                        margin-left:70.83333%
-                    }
-                    .el-col-md-pull-17 {
-                        position:relative;
-                        right:70.83333%
-                    }
-                    .el-col-md-push-17 {
-                        position:relative;
-                        left:70.83333%
-                    }
-                    .el-col-md-18 {
-                        width:75%
-                    }
-                    .el-col-md-offset-18 {
-                        margin-left:75%
-                    }
-                    .el-col-md-pull-18 {
-                        position:relative;
-                        right:75%
-                    }
-                    .el-col-md-push-18 {
-                        position:relative;
-                        left:75%
-                    }
-                    .el-col-md-19 {
-                        width:79.16667%
-                    }
-                    .el-col-md-offset-19 {
-                        margin-left:79.16667%
-                    }
-                    .el-col-md-pull-19 {
-                        position:relative;
-                        right:79.16667%
-                    }
-                    .el-col-md-push-19 {
-                        position:relative;
-                        left:79.16667%
-                    }
-                    .el-col-md-20 {
-                        width:83.33333%
-                    }
-                    .el-col-md-offset-20 {
-                        margin-left:83.33333%
-                    }
-                    .el-col-md-pull-20 {
-                        position:relative;
-                        right:83.33333%
-                    }
-                    .el-col-md-push-20 {
-                        position:relative;
-                        left:83.33333%
-                    }
-                    .el-col-md-21 {
-                        width:87.5%
-                    }
-                    .el-col-md-offset-21 {
-                        margin-left:87.5%
-                    }
-                    .el-col-md-pull-21 {
-                        position:relative;
-                        right:87.5%
-                    }
-                    .el-col-md-push-21 {
-                        position:relative;
-                        left:87.5%
-                    }
-                    .el-col-md-22 {
-                        width:91.66667%
-                    }
-                    .el-col-md-offset-22 {
-                        margin-left:91.66667%
-                    }
-                    .el-col-md-pull-22 {
-                        position:relative;
-                        right:91.66667%
-                    }
-                    .el-col-md-push-22 {
-                        position:relative;
-                        left:91.66667%
-                    }
-                    .el-col-md-23 {
-                        width:95.83333%
-                    }
-                    .el-col-md-offset-23 {
-                        margin-left:95.83333%
-                    }
-                    .el-col-md-pull-23 {
-                        position:relative;
-                        right:95.83333%
-                    }
-                    .el-col-md-push-23 {
-                        position:relative;
-                        left:95.83333%
-                    }
-                    .el-col-md-24 {
-                        width:100%
-                    }
-                    .el-col-md-offset-24 {
-                        margin-left:100%
-                    }
-                    .el-col-md-pull-24 {
-                        position:relative;
-                        right:100%
-                    }
-                    .el-col-md-push-24 {
-                        position:relative;
-                        left:100%
-                    }
-                    }@media only screen and (min-width:1200px) {
-                        .el-col-lg-0 {
-                        display:none;
-                        width:0%
-                    }
-                    .el-col-lg-offset-0 {
-                        margin-left:0
-                    }
-                    .el-col-lg-pull-0 {
-                        position:relative;
-                        right:0
-                    }
-                    .el-col-lg-push-0 {
-                        position:relative;
-                        left:0
-                    }
-                    .el-col-lg-1 {
-                        width:4.16667%
-                    }
-                    .el-col-lg-offset-1 {
-                        margin-left:4.16667%
-                    }
-                    .el-col-lg-pull-1 {
-                        position:relative;
-                        right:4.16667%
-                    }
-                    .el-col-lg-push-1 {
-                        position:relative;
-                        left:4.16667%
-                    }
-                    .el-col-lg-2 {
-                        width:8.33333%
-                    }
-                    .el-col-lg-offset-2 {
-                        margin-left:8.33333%
-                    }
-                    .el-col-lg-pull-2 {
-                        position:relative;
-                        right:8.33333%
-                    }
-                    .el-col-lg-push-2 {
-                        position:relative;
-                        left:8.33333%
-                    }
-                    .el-col-lg-3 {
-                        width:12.5%
-                    }
-                    .el-col-lg-offset-3 {
-                        margin-left:12.5%
-                    }
-                    .el-col-lg-pull-3 {
-                        position:relative;
-                        right:12.5%
-                    }
-                    .el-col-lg-push-3 {
-                        position:relative;
-                        left:12.5%
-                    }
-                    .el-col-lg-4 {
-                        width:16.66667%
-                    }
-                    .el-col-lg-offset-4 {
-                        margin-left:16.66667%
-                    }
-                    .el-col-lg-pull-4 {
-                        position:relative;
-                        right:16.66667%
-                    }
-                    .el-col-lg-push-4 {
-                        position:relative;
-                        left:16.66667%
-                    }
-                    .el-col-lg-5 {
-                        width:20.83333%
-                    }
-                    .el-col-lg-offset-5 {
-                        margin-left:20.83333%
-                    }
-                    .el-col-lg-pull-5 {
-                        position:relative;
-                        right:20.83333%
-                    }
-                    .el-col-lg-push-5 {
-                        position:relative;
-                        left:20.83333%
-                    }
-                    .el-col-lg-6 {
-                        width:25%
-                    }
-                    .el-col-lg-offset-6 {
-                        margin-left:25%
-                    }
-                    .el-col-lg-pull-6 {
-                        position:relative;
-                        right:25%
-                    }
-                    .el-col-lg-push-6 {
-                        position:relative;
-                        left:25%
-                    }
-                    .el-col-lg-7 {
-                        width:29.16667%
-                    }
-                    .el-col-lg-offset-7 {
-                        margin-left:29.16667%
-                    }
-                    .el-col-lg-pull-7 {
-                        position:relative;
-                        right:29.16667%
-                    }
-                    .el-col-lg-push-7 {
-                        position:relative;
-                        left:29.16667%
-                    }
-                    .el-col-lg-8 {
-                        width:33.33333%
-                    }
-                    .el-col-lg-offset-8 {
-                        margin-left:33.33333%
-                    }
-                    .el-col-lg-pull-8 {
-                        position:relative;
-                        right:33.33333%
-                    }
-                    .el-col-lg-push-8 {
-                        position:relative;
-                        left:33.33333%
-                    }
-                    .el-col-lg-9 {
-                        width:37.5%
-                    }
-                    .el-col-lg-offset-9 {
-                        margin-left:37.5%
-                    }
-                    .el-col-lg-pull-9 {
-                        position:relative;
-                        right:37.5%
-                    }
-                    .el-col-lg-push-9 {
-                        position:relative;
-                        left:37.5%
-                    }
-                    .el-col-lg-10 {
-                        width:41.66667%
-                    }
-                    .el-col-lg-offset-10 {
-                        margin-left:41.66667%
-                    }
-                    .el-col-lg-pull-10 {
-                        position:relative;
-                        right:41.66667%
-                    }
-                    .el-col-lg-push-10 {
-                        position:relative;
-                        left:41.66667%
-                    }
-                    .el-col-lg-11 {
-                        width:45.83333%
-                    }
-                    .el-col-lg-offset-11 {
-                        margin-left:45.83333%
-                    }
-                    .el-col-lg-pull-11 {
-                        position:relative;
-                        right:45.83333%
-                    }
-                    .el-col-lg-push-11 {
-                        position:relative;
-                        left:45.83333%
-                    }
-                    .el-col-lg-12 {
-                        width:50%
-                    }
-                    .el-col-lg-offset-12 {
-                        margin-left:50%
-                    }
-                    .el-col-lg-pull-12 {
-                        position:relative;
-                        right:50%
-                    }
-                    .el-col-lg-push-12 {
-                        position:relative;
-                        left:50%
-                    }
-                    .el-col-lg-13 {
-                        width:54.16667%
-                    }
-                    .el-col-lg-offset-13 {
-                        margin-left:54.16667%
-                    }
-                    .el-col-lg-pull-13 {
-                        position:relative;
-                        right:54.16667%
-                    }
-                    .el-col-lg-push-13 {
-                        position:relative;
-                        left:54.16667%
-                    }
-                    .el-col-lg-14 {
-                        width:58.33333%
-                    }
-                    .el-col-lg-offset-14 {
-                        margin-left:58.33333%
-                    }
-                    .el-col-lg-pull-14 {
-                        position:relative;
-                        right:58.33333%
-                    }
-                    .el-col-lg-push-14 {
-                        position:relative;
-                        left:58.33333%
-                    }
-                    .el-col-lg-15 {
-                        width:62.5%
-                    }
-                    .el-col-lg-offset-15 {
-                        margin-left:62.5%
-                    }
-                    .el-col-lg-pull-15 {
-                        position:relative;
-                        right:62.5%
-                    }
-                    .el-col-lg-push-15 {
-                        position:relative;
-                        left:62.5%
-                    }
-                    .el-col-lg-16 {
-                        width:66.66667%
-                    }
-                    .el-col-lg-offset-16 {
-                        margin-left:66.66667%
-                    }
-                    .el-col-lg-pull-16 {
-                        position:relative;
-                        right:66.66667%
-                    }
-                    .el-col-lg-push-16 {
-                        position:relative;
-                        left:66.66667%
-                    }
-                    .el-col-lg-17 {
-                        width:70.83333%
-                    }
-                    .el-col-lg-offset-17 {
-                        margin-left:70.83333%
-                    }
-                    .el-col-lg-pull-17 {
-                        position:relative;
-                        right:70.83333%
-                    }
-                    .el-col-lg-push-17 {
-                        position:relative;
-                        left:70.83333%
-                    }
-                    .el-col-lg-18 {
-                        width:75%
-                    }
-                    .el-col-lg-offset-18 {
-                        margin-left:75%
-                    }
-                    .el-col-lg-pull-18 {
-                        position:relative;
-                        right:75%
-                    }
-                    .el-col-lg-push-18 {
-                        position:relative;
-                        left:75%
-                    }
-                    .el-col-lg-19 {
-                        width:79.16667%
-                    }
-                    .el-col-lg-offset-19 {
-                        margin-left:79.16667%
-                    }
-                    .el-col-lg-pull-19 {
-                        position:relative;
-                        right:79.16667%
-                    }
-                    .el-col-lg-push-19 {
-                        position:relative;
-                        left:79.16667%
-                    }
-                    .el-col-lg-20 {
-                        width:83.33333%
-                    }
-                    .el-col-lg-offset-20 {
-                        margin-left:83.33333%
-                    }
-                    .el-col-lg-pull-20 {
-                        position:relative;
-                        right:83.33333%
-                    }
-                    .el-col-lg-push-20 {
-                        position:relative;
-                        left:83.33333%
-                    }
-                    .el-col-lg-21 {
-                        width:87.5%
-                    }
-                    .el-col-lg-offset-21 {
-                        margin-left:87.5%
-                    }
-                    .el-col-lg-pull-21 {
-                        position:relative;
-                        right:87.5%
-                    }
-                    .el-col-lg-push-21 {
-                        position:relative;
-                        left:87.5%
-                    }
-                    .el-col-lg-22 {
-                        width:91.66667%
-                    }
-                    .el-col-lg-offset-22 {
-                        margin-left:91.66667%
-                    }
-                    .el-col-lg-pull-22 {
-                        position:relative;
-                        right:91.66667%
-                    }
-                    .el-col-lg-push-22 {
-                        position:relative;
-                        left:91.66667%
-                    }
-                    .el-col-lg-23 {
-                        width:95.83333%
-                    }
-                    .el-col-lg-offset-23 {
-                        margin-left:95.83333%
-                    }
-                    .el-col-lg-pull-23 {
-                        position:relative;
-                        right:95.83333%
-                    }
-                    .el-col-lg-push-23 {
-                        position:relative;
-                        left:95.83333%
-                    }
-                    .el-col-lg-24 {
-                        width:100%
-                    }
-                    .el-col-lg-offset-24 {
-                        margin-left:100%
-                    }
-                    .el-col-lg-pull-24 {
-                        position:relative;
-                        right:100%
-                    }
-                    .el-col-lg-push-24 {
-                        position:relative;
-                        left:100%
-                    }
-                    }@media only screen and (min-width:1920px) {
-                        .el-col-xl-0 {
-                        display:none;
-                        width:0%
-                    }
-                    .el-col-xl-offset-0 {
-                        margin-left:0
-                    }
-                    .el-col-xl-pull-0 {
-                        position:relative;
-                        right:0
-                    }
-                    .el-col-xl-push-0 {
-                        position:relative;
-                        left:0
-                    }
-                    .el-col-xl-1 {
-                        width:4.16667%
-                    }
-                    .el-col-xl-offset-1 {
-                        margin-left:4.16667%
-                    }
-                    .el-col-xl-pull-1 {
-                        position:relative;
-                        right:4.16667%
-                    }
-                    .el-col-xl-push-1 {
-                        position:relative;
-                        left:4.16667%
-                    }
-                    .el-col-xl-2 {
-                        width:8.33333%
-                    }
-                    .el-col-xl-offset-2 {
-                        margin-left:8.33333%
-                    }
-                    .el-col-xl-pull-2 {
-                        position:relative;
-                        right:8.33333%
-                    }
-                    .el-col-xl-push-2 {
-                        position:relative;
-                        left:8.33333%
-                    }
-                    .el-col-xl-3 {
-                        width:12.5%
-                    }
-                    .el-col-xl-offset-3 {
-                        margin-left:12.5%
-                    }
-                    .el-col-xl-pull-3 {
-                        position:relative;
-                        right:12.5%
-                    }
-                    .el-col-xl-push-3 {
-                        position:relative;
-                        left:12.5%
-                    }
-                    .el-col-xl-4 {
-                        width:16.66667%
-                    }
-                    .el-col-xl-offset-4 {
-                        margin-left:16.66667%
-                    }
-                    .el-col-xl-pull-4 {
-                        position:relative;
-                        right:16.66667%
-                    }
-                    .el-col-xl-push-4 {
-                        position:relative;
-                        left:16.66667%
-                    }
-                    .el-col-xl-5 {
-                        width:20.83333%
-                    }
-                    .el-col-xl-offset-5 {
-                        margin-left:20.83333%
-                    }
-                    .el-col-xl-pull-5 {
-                        position:relative;
-                        right:20.83333%
-                    }
-                    .el-col-xl-push-5 {
-                        position:relative;
-                        left:20.83333%
-                    }
-                    .el-col-xl-6 {
-                        width:25%
-                    }
-                    .el-col-xl-offset-6 {
-                        margin-left:25%
-                    }
-                    .el-col-xl-pull-6 {
-                        position:relative;
-                        right:25%
-                    }
-                    .el-col-xl-push-6 {
-                        position:relative;
-                        left:25%
-                    }
-                    .el-col-xl-7 {
-                        width:29.16667%
-                    }
-                    .el-col-xl-offset-7 {
-                        margin-left:29.16667%
-                    }
-                    .el-col-xl-pull-7 {
-                        position:relative;
-                        right:29.16667%
-                    }
-                    .el-col-xl-push-7 {
-                        position:relative;
-                        left:29.16667%
-                    }
-                    .el-col-xl-8 {
-                        width:33.33333%
-                    }
-                    .el-col-xl-offset-8 {
-                        margin-left:33.33333%
-                    }
-                    .el-col-xl-pull-8 {
-                        position:relative;
-                        right:33.33333%
-                    }
-                    .el-col-xl-push-8 {
-                        position:relative;
-                        left:33.33333%
-                    }
-                    .el-col-xl-9 {
-                        width:37.5%
-                    }
-                    .el-col-xl-offset-9 {
-                        margin-left:37.5%
-                    }
-                    .el-col-xl-pull-9 {
-                        position:relative;
-                        right:37.5%
-                    }
-                    .el-col-xl-push-9 {
-                        position:relative;
-                        left:37.5%
-                    }
-                    .el-col-xl-10 {
-                        width:41.66667%
-                    }
-                    .el-col-xl-offset-10 {
-                        margin-left:41.66667%
-                    }
-                    .el-col-xl-pull-10 {
-                        position:relative;
-                        right:41.66667%
-                    }
-                    .el-col-xl-push-10 {
-                        position:relative;
-                        left:41.66667%
-                    }
-                    .el-col-xl-11 {
-                        width:45.83333%
-                    }
-                    .el-col-xl-offset-11 {
-                        margin-left:45.83333%
-                    }
-                    .el-col-xl-pull-11 {
-                        position:relative;
-                        right:45.83333%
-                    }
-                    .el-col-xl-push-11 {
-                        position:relative;
-                        left:45.83333%
-                    }
-                    .el-col-xl-12 {
-                        width:50%
-                    }
-                    .el-col-xl-offset-12 {
-                        margin-left:50%
-                    }
-                    .el-col-xl-pull-12 {
-                        position:relative;
-                        right:50%
-                    }
-                    .el-col-xl-push-12 {
-                        position:relative;
-                        left:50%
-                    }
-                    .el-col-xl-13 {
-                        width:54.16667%
-                    }
-                    .el-col-xl-offset-13 {
-                        margin-left:54.16667%
-                    }
-                    .el-col-xl-pull-13 {
-                        position:relative;
-                        right:54.16667%
-                    }
-                    .el-col-xl-push-13 {
-                        position:relative;
-                        left:54.16667%
-                    }
-                    .el-col-xl-14 {
-                        width:58.33333%
-                    }
-                    .el-col-xl-offset-14 {
-                        margin-left:58.33333%
-                    }
-                    .el-col-xl-pull-14 {
-                        position:relative;
-                        right:58.33333%
-                    }
-                    .el-col-xl-push-14 {
-                        position:relative;
-                        left:58.33333%
-                    }
-                    .el-col-xl-15 {
-                        width:62.5%
-                    }
-                    .el-col-xl-offset-15 {
-                        margin-left:62.5%
-                    }
-                    .el-col-xl-pull-15 {
-                        position:relative;
-                        right:62.5%
-                    }
-                    .el-col-xl-push-15 {
-                        position:relative;
-                        left:62.5%
-                    }
-                    .el-col-xl-16 {
-                        width:66.66667%
-                    }
-                    .el-col-xl-offset-16 {
-                        margin-left:66.66667%
-                    }
-                    .el-col-xl-pull-16 {
-                        position:relative;
-                        right:66.66667%
-                    }
-                    .el-col-xl-push-16 {
-                        position:relative;
-                        left:66.66667%
-                    }
-                    .el-col-xl-17 {
-                        width:70.83333%
-                    }
-                    .el-col-xl-offset-17 {
-                        margin-left:70.83333%
-                    }
-                    .el-col-xl-pull-17 {
-                        position:relative;
-                        right:70.83333%
-                    }
-                    .el-col-xl-push-17 {
-                        position:relative;
-                        left:70.83333%
-                    }
-                    .el-col-xl-18 {
-                        width:75%
-                    }
-                    .el-col-xl-offset-18 {
-                        margin-left:75%
-                    }
-                    .el-col-xl-pull-18 {
-                        position:relative;
-                        right:75%
-                    }
-                    .el-col-xl-push-18 {
-                        position:relative;
-                        left:75%
-                    }
-                    .el-col-xl-19 {
-                        width:79.16667%
-                    }
-                    .el-col-xl-offset-19 {
-                        margin-left:79.16667%
-                    }
-                    .el-col-xl-pull-19 {
-                        position:relative;
-                        right:79.16667%
-                    }
-                    .el-col-xl-push-19 {
-                        position:relative;
-                        left:79.16667%
-                    }
-                    .el-col-xl-20 {
-                        width:83.33333%
-                    }
-                    .el-col-xl-offset-20 {
-                        margin-left:83.33333%
-                    }
-                    .el-col-xl-pull-20 {
-                        position:relative;
-                        right:83.33333%
-                    }
-                    .el-col-xl-push-20 {
-                        position:relative;
-                        left:83.33333%
-                    }
-                    .el-col-xl-21 {
-                        width:87.5%
-                    }
-                    .el-col-xl-offset-21 {
-                        margin-left:87.5%
-                    }
-                    .el-col-xl-pull-21 {
-                        position:relative;
-                        right:87.5%
-                    }
-                    .el-col-xl-push-21 {
-                        position:relative;
-                        left:87.5%
-                    }
-                    .el-col-xl-22 {
-                        width:91.66667%
-                    }
-                    .el-col-xl-offset-22 {
-                        margin-left:91.66667%
-                    }
-                    .el-col-xl-pull-22 {
-                        position:relative;
-                        right:91.66667%
-                    }
-                    .el-col-xl-push-22 {
-                        position:relative;
-                        left:91.66667%
-                    }
-                    .el-col-xl-23 {
-                        width:95.83333%
-                    }
-                    .el-col-xl-offset-23 {
-                        margin-left:95.83333%
-                    }
-                    .el-col-xl-pull-23 {
-                        position:relative;
-                        right:95.83333%
-                    }
-                    .el-col-xl-push-23 {
-                        position:relative;
-                        left:95.83333%
-                    }
-                    .el-col-xl-24 {
-                        width:100%
-                    }
-                    .el-col-xl-offset-24 {
-                        margin-left:100%
-                    }
-                    .el-col-xl-pull-24 {
-                        position:relative;
-                        right:100%
-                    }
-                    .el-col-xl-push-24 {
-                        position:relative;
-                        left:100%
-                    }
-                    }@-webkit-keyframes progress {
-                        0% {
-                        background-position:0 0
-                    }
-                    100% {
-                        background-position:32px 0
-                    }
-                    }.el-upload {
-                        display:inline-block;
-                        text-align:center;
-                        cursor:pointer;
-                        outline:0
-                    }
-                    .el-upload__input {
-                        display:none
-                    }
-                    .el-upload__tip {
-                        font-size:12px;
-                        color:#606266;
-                        margin-top:7px
-                    }
-                    .el-upload iframe {
-                        position:absolute;
-                        z-index:-1;
-                        top:0;
-                        left:0
-                    }
-                    .el-upload--picture-card {
-                        background-color:#fbfdff;
-                        border:1px dashed #c0ccda;
-                        border-radius:6px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        width:148px;
-                        height:148px;
-                        cursor:pointer;
-                        line-height:146px;
-                        vertical-align:top
-                    }
-                    .el-upload--picture-card i {
-                        font-size:28px;
-                        color:#8c939d
-                    }
-                    .el-upload--picture-card:hover,.el-upload:focus {
-                        border-color:#409eff;
-                        color:#409eff
-                    }
-                    .el-upload:focus .el-upload-dragger {
-                        border-color:#409eff
-                    }
-                    .el-upload-dragger {
-                        background-color:#fff;
-                        border:1px dashed #d9d9d9;
-                        border-radius:6px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        width:360px;
-                        height:180px;
-                        text-align:center;
-                        cursor:pointer;
-                        overflow:hidden
-                    }
-                    .el-upload-dragger .el-icon-upload {
-                        font-size:67px;
-                        color:#c0c4cc;
-                        margin:40px 0 16px;
-                        line-height:50px
-                    }
-                    .el-upload-dragger+.el-upload__tip {
-                        text-align:center
-                    }
-                    .el-upload-dragger~.el-upload__files {
-                        border-top:1px solid #dcdfe6;
-                        margin-top:7px;
-                        padding-top:5px
-                    }
-                    .el-upload-dragger .el-upload__text {
-                        color:#606266;
-                        font-size:14px;
-                        text-align:center
-                    }
-                    .el-upload-dragger .el-upload__text em {
-                        color:#409eff;
-                        font-style:normal
-                    }
-                    .el-upload-dragger:hover {
-                        border-color:#409eff
-                    }
-                    .el-upload-dragger.is-dragover {
-                        background-color:rgba(32,159,255,.06);
-                        border:2px dashed #409eff
-                    }
-                    .el-upload-list {
-                        margin:0;
-                        padding:0;
-                        list-style:none
-                    }
-                    .el-upload-list__item {
-                        -webkit-transition:all .5s cubic-bezier(.55,0,.1,1);
-                        transition:all .5s cubic-bezier(.55,0,.1,1);
-                        font-size:14px;
-                        color:#606266;
-                        line-height:1.8;
-                        margin-top:5px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        border-radius:4px;
-                        width:100%
-                    }
-                    .el-upload-list__item .el-progress {
-                        position:absolute;
-                        top:20px;
-                        width:100%
-                    }
-                    .el-upload-list__item .el-progress__text {
-                        position:absolute;
-                        right:0;
-                        top:-13px
-                    }
-                    .el-upload-list__item .el-progress-bar {
-                        margin-right:0;
-                        padding-right:0
-                    }
-                    .el-upload-list__item:first-child {
-                        margin-top:10px
-                    }
-                    .el-upload-list__item .el-icon-upload-success {
-                        color:#67c23a
-                    }
-                    .el-upload-list__item .el-icon-close {
-                        display:none;
-                        position:absolute;
-                        top:5px;
-                        right:5px;
-                        cursor:pointer;
-                        opacity:.75;
-                        color:#606266
-                    }
-                    .el-upload-list__item .el-icon-close:hover {
-                        opacity:1
-                    }
-                    .el-upload-list__item .el-icon-close-tip {
-                        display:none;
-                        position:absolute;
-                        top:5px;
-                        right:5px;
-                        font-size:12px;
-                        cursor:pointer;
-                        opacity:1;
-                        color:#409eff
-                    }
-                    .el-upload-list__item:hover .el-icon-close {
-                        display:inline-block
-                    }
-                    .el-upload-list__item:hover .el-progress__text {
-                        display:none
-                    }
-                    .el-upload-list__item.is-success .el-upload-list__item-status-label {
-                        display:block
-                    }
-                    .el-upload-list__item.is-success .el-upload-list__item-name:focus,.el-upload-list__item.is-success .el-upload-list__item-name:hover {
-                        color:#409eff;
-                        cursor:pointer
-                    }
-                    .el-upload-list__item.is-success:focus:not(:hover) .el-icon-close-tip {
-                        display:inline-block
-                    }
-                    .el-upload-list__item.is-success:active,.el-upload-list__item.is-success:not(.focusing):focus {
-                        outline-width:0
-                    }
-                    .el-upload-list__item.is-success:active .el-icon-close-tip,.el-upload-list__item.is-success:focus .el-upload-list__item-status-label,.el-upload-list__item.is-success:hover .el-upload-list__item-status-label,.el-upload-list__item.is-success:not(.focusing):focus .el-icon-close-tip {
-                        display:none
-                    }
-                    .el-upload-list.is-disabled .el-upload-list__item:hover .el-upload-list__item-status-label {
-                        display:block
-                    }
-                    .el-upload-list__item-name {
-                        color:#606266;
-                        display:block;
-                        margin-right:40px;
-                        overflow:hidden;
-                        padding-left:4px;
-                        text-overflow:ellipsis;
-                        -webkit-transition:color .3s;
-                        transition:color .3s;
-                        white-space:nowrap
-                    }
-                    .el-upload-list__item-name [class^=el-icon] {
-                        height:100%;
-                        margin-right:7px;
-                        color:#909399;
-                        line-height:inherit
-                    }
-                    .el-upload-list__item-status-label {
-                        position:absolute;
-                        right:5px;
-                        top:0;
-                        line-height:inherit;
-                        display:none
-                    }
-                    .el-upload-list__item-delete {
-                        position:absolute;
-                        right:10px;
-                        top:0;
-                        font-size:12px;
-                        color:#606266;
-                        display:none
-                    }
-                    .el-upload-list__item-delete:hover {
-                        color:#409eff
-                    }
-                    .el-upload-list--picture-card {
-                        margin:0;
-                        display:inline;
-                        vertical-align:top
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item {
-                        overflow:hidden;
-                        background-color:#fff;
-                        border:1px solid #c0ccda;
-                        border-radius:6px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        width:148px;
-                        height:148px;
-                        margin:0 8px 8px 0;
-                        display:inline-block
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item .el-icon-check,.el-upload-list--picture-card .el-upload-list__item .el-icon-circle-check {
-                        color:#fff
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item .el-icon-close,.el-upload-list--picture-card .el-upload-list__item:hover .el-upload-list__item-status-label {
-                        display:none
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item:hover .el-progress__text {
-                        display:block
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item-name {
-                        display:none
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item-thumbnail {
-                        width:100%;
-                        height:100%
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item-status-label {
-                        position:absolute;
-                        right:-15px;
-                        top:-6px;
-                        width:40px;
-                        height:24px;
-                        background:#13ce66;
-                        text-align:center;
-                        -webkit-transform:rotate(45deg);
-                        transform:rotate(45deg);
-                        -webkit-box-shadow:0 0 1pc 1px rgba(0,0,0,.2);
-                        box-shadow:0 0 1pc 1px rgba(0,0,0,.2)
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item-status-label i {
-                        font-size:12px;
-                        margin-top:11px;
-                        -webkit-transform:rotate(-45deg);
-                        transform:rotate(-45deg)
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item-actions {
-                        position:absolute;
-                        width:100%;
-                        height:100%;
-                        left:0;
-                        top:0;
-                        cursor:default;
-                        text-align:center;
-                        color:#fff;
-                        opacity:0;
-                        font-size:20px;
-                        background-color:rgba(0,0,0,.5);
-                        -webkit-transition:opacity .3s;
-                        transition:opacity .3s
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item-actions::after {
-                        display:inline-block;
-                        height:100%;
-                        vertical-align:middle
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item-actions span {
-                        display:none;
-                        cursor:pointer
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item-actions span+span {
-                        margin-left:15px
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item-actions .el-upload-list__item-delete {
-                        position:static;
-                        font-size:inherit;
-                        color:inherit
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item-actions:hover {
-                        opacity:1
-                    }
-                    .el-upload-list--picture-card .el-upload-list__item-actions:hover span {
-                        display:inline-block
-                    }
-                    .el-upload-list--picture-card .el-progress {
-                        top:50%;
-                        left:50%;
-                        -webkit-transform:translate(-50%,-50%);
-                        transform:translate(-50%,-50%);
-                        bottom:auto;
-                        width:126px
-                    }
-                    .el-upload-list--picture-card .el-progress .el-progress__text {
-                        top:50%
-                    }
-                    .el-upload-list--picture .el-upload-list__item {
-                        overflow:hidden;
-                        z-index:0;
-                        background-color:#fff;
-                        border:1px solid #c0ccda;
-                        border-radius:6px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        margin-top:10px;
-                        padding:10px 10px 10px 90px;
-                        height:92px
-                    }
-                    .el-upload-list--picture .el-upload-list__item .el-icon-check,.el-upload-list--picture .el-upload-list__item .el-icon-circle-check {
-                        color:#fff
-                    }
-                    .el-upload-list--picture .el-upload-list__item:hover .el-upload-list__item-status-label {
-                        background:0 0;
-                        -webkit-box-shadow:none;
-                        box-shadow:none;
-                        top:-2px;
-                        right:-12px
-                    }
-                    .el-upload-list--picture .el-upload-list__item:hover .el-progress__text {
-                        display:block
-                    }
-                    .el-upload-list--picture .el-upload-list__item.is-success .el-upload-list__item-name {
-                        line-height:70px;
-                        margin-top:0
-                    }
-                    .el-upload-list--picture .el-upload-list__item.is-success .el-upload-list__item-name i {
-                        display:none
-                    }
-                    .el-upload-list--picture .el-upload-list__item-thumbnail {
-                        vertical-align:middle;
-                        display:inline-block;
-                        width:70px;
-                        height:70px;
-                        float:left;
-                        position:relative;
-                        z-index:1;
-                        margin-left:-80px;
-                        background-color:#fff
-                    }
-                    .el-upload-list--picture .el-upload-list__item-name {
-                        display:block;
-                        margin-top:20px
-                    }
-                    .el-upload-list--picture .el-upload-list__item-name i {
-                        font-size:70px;
-                        line-height:1;
-                        position:absolute;
-                        left:9px;
-                        top:10px
-                    }
-                    .el-upload-list--picture .el-upload-list__item-status-label {
-                        position:absolute;
-                        right:-17px;
-                        top:-7px;
-                        width:46px;
-                        height:26px;
-                        background:#13ce66;
-                        text-align:center;
-                        -webkit-transform:rotate(45deg);
-                        transform:rotate(45deg);
-                        -webkit-box-shadow:0 1px 1px #ccc;
-                        box-shadow:0 1px 1px #ccc
-                    }
-                    .el-upload-list--picture .el-upload-list__item-status-label i {
-                        font-size:12px;
-                        margin-top:12px;
-                        -webkit-transform:rotate(-45deg);
-                        transform:rotate(-45deg)
-                    }
-                    .el-upload-list--picture .el-progress {
-                        position:relative;
-                        top:-7px
-                    }
-                    .el-upload-cover {
-                        position:absolute;
-                        left:0;
-                        top:0;
-                        width:100%;
-                        height:100%;
-                        overflow:hidden;
-                        z-index:10;
-                        cursor:default
-                    }
-                    .el-upload-cover::after {
-                        display:inline-block;
-                        height:100%;
-                        vertical-align:middle
-                    }
-                    .el-upload-cover img {
-                        display:block;
-                        width:100%;
-                        height:100%
-                    }
-                    .el-upload-cover__label {
-                        position:absolute;
-                        right:-15px;
-                        top:-6px;
-                        width:40px;
-                        height:24px;
-                        background:#13ce66;
-                        text-align:center;
-                        -webkit-transform:rotate(45deg);
-                        transform:rotate(45deg);
-                        -webkit-box-shadow:0 0 1pc 1px rgba(0,0,0,.2);
-                        box-shadow:0 0 1pc 1px rgba(0,0,0,.2)
-                    }
-                    .el-upload-cover__label i {
-                        font-size:12px;
-                        margin-top:11px;
-                        -webkit-transform:rotate(-45deg);
-                        transform:rotate(-45deg);
-                        color:#fff
-                    }
-                    .el-upload-cover__progress {
-                        display:inline-block;
-                        vertical-align:middle;
-                        position:static;
-                        width:243px
-                    }
-                    .el-upload-cover__progress+.el-upload__inner {
-                        opacity:0
-                    }
-                    .el-upload-cover__content {
-                        position:absolute;
-                        top:0;
-                        left:0;
-                        width:100%;
-                        height:100%
-                    }
-                    .el-upload-cover__interact {
-                        position:absolute;
-                        bottom:0;
-                        left:0;
-                        width:100%;
-                        height:100%;
-                        background-color:rgba(0,0,0,.72);
-                        text-align:center
-                    }
-                    .el-upload-cover__interact .btn {
-                        display:inline-block;
-                        color:#fff;
-                        font-size:14px;
-                        cursor:pointer;
-                        vertical-align:middle;
-                        -webkit-transition:opacity .3s cubic-bezier(.23,1,.32,1),-webkit-transform .3s cubic-bezier(.23,1,.32,1);
-                        transition:opacity .3s cubic-bezier(.23,1,.32,1),-webkit-transform .3s cubic-bezier(.23,1,.32,1);
-                        transition:transform .3s cubic-bezier(.23,1,.32,1),opacity .3s cubic-bezier(.23,1,.32,1);
-                        transition:transform .3s cubic-bezier(.23,1,.32,1),opacity .3s cubic-bezier(.23,1,.32,1),-webkit-transform .3s cubic-bezier(.23,1,.32,1);
-                        margin-top:60px
-                    }
-                    .el-upload-cover__interact .btn span {
-                        opacity:0;
-                        -webkit-transition:opacity .15s linear;
-                        transition:opacity .15s linear
-                    }
-                    .el-upload-cover__interact .btn:not(:first-child) {
-                        margin-left:35px
-                    }
-                    .el-upload-cover__interact .btn:hover {
-                        -webkit-transform:translateY(-13px);
-                        transform:translateY(-13px)
-                    }
-                    .el-upload-cover__interact .btn:hover span {
-                        opacity:1
-                    }
-                    .el-upload-cover__interact .btn i {
-                        color:#fff;
-                        display:block;
-                        font-size:24px;
-                        line-height:inherit;
-                        margin:0 auto 5px
-                    }
-                    .el-upload-cover__title {
-                        position:absolute;
-                        bottom:0;
-                        left:0;
-                        background-color:#fff;
-                        height:36px;
-                        width:100%;
-                        overflow:hidden;
-                        text-overflow:ellipsis;
-                        white-space:nowrap;
-                        font-weight:400;
-                        text-align:left;
-                        padding:0 10px;
-                        margin:0;
-                        line-height:36px;
-                        font-size:14px;
-                        color:#303133
-                    }
-                    .el-upload-cover+.el-upload__inner {
-                        opacity:0;
-                        position:relative;
-                        z-index:1
-                    }
-                    .el-progress {
-                        position:relative;
-                        line-height:1
-                    }
-                    .el-progress__text {
-                        font-size:14px;
-                        color:#606266;
-                        display:inline-block;
-                        vertical-align:middle;
-                        margin-left:10px;
-                        line-height:1
-                    }
-                    .el-progress__text i {
-                        vertical-align:middle;
-                        display:block
-                    }
-                    .el-progress--circle,.el-progress--dashboard {
-                        display:inline-block
-                    }
-                    .el-progress--circle .el-progress__text,.el-progress--dashboard .el-progress__text {
-                        position:absolute;
-                        top:50%;
-                        left:0;
-                        width:100%;
-                        text-align:center;
-                        margin:0;
-                        -webkit-transform:translate(0,-50%);
-                        transform:translate(0,-50%)
-                    }
-                    .el-progress--circle .el-progress__text i,.el-progress--dashboard .el-progress__text i {
-                        vertical-align:middle;
-                        display:inline-block
-                    }
-                    .el-progress--without-text .el-progress__text {
-                        display:none
-                    }
-                    .el-progress--without-text .el-progress-bar {
-                        padding-right:0;
-                        margin-right:0;
-                        display:block
-                    }
-                    .el-progress--text-inside .el-progress-bar {
-                        padding-right:0;
-                        margin-right:0
-                    }
-                    .el-progress.is-success .el-progress-bar__inner {
-                        background-color:#67c23a
-                    }
-                    .el-progress.is-success .el-progress__text {
-                        color:#67c23a
-                    }
-                    .el-progress.is-warning .el-progress-bar__inner {
-                        background-color:#e6a23c
-                    }
                     .el-badge__content,.el-progress.is-exception .el-progress-bar__inner {
                         background-color:#f56c6c
-                    }
-                    .el-progress.is-warning .el-progress__text {
-                        color:#e6a23c
-                    }
-                    .el-progress.is-exception .el-progress__text {
-                        color:#f56c6c
-                    }
-                    .el-progress-bar {
-                        padding-right:50px;
-                        display:inline-block;
-                        vertical-align:middle;
-                        width:100%;
-                        margin-right:-55px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-card__header,.el-message,.el-step__icon {
-                        -webkit-box-sizing:border-box
-                    }
-                    .el-progress-bar__outer {
-                        height:6px;
-                        border-radius:100px;
-                        background-color:#ebeef5;
-                        overflow:hidden;
-                        position:relative;
-                        vertical-align:middle
-                    }
-                    .el-progress-bar__inner {
-                        position:absolute;
-                        left:0;
-                        top:0;
-                        height:100%;
-                        background-color:#409eff;
-                        text-align:right;
-                        border-radius:100px;
-                        line-height:1;
-                        white-space:nowrap;
-                        -webkit-transition:width .6s ease;
-                        transition:width .6s ease
-                    }
-                    .el-progress-bar__inner::after {
-                        display:inline-block;
-                        height:100%;
-                        vertical-align:middle
-                    }
-                    .el-progress-bar__innerText {
-                        display:inline-block;
-                        vertical-align:middle;
-                        color:#fff;
-                        font-size:12px;
-                        margin:0 5px
-                    }
-                    @keyframes progress {
-                        0% {
-                        background-position:0 0
-                    }
-                    100% {
-                        background-position:32px 0
-                    }
-                    }.el-time-spinner {
-                        width:100%;
-                        white-space:nowrap
-                    }
-                    .el-spinner {
-                        display:inline-block;
-                        vertical-align:middle
-                    }
-                    .el-spinner-inner {
-                        -webkit-animation:rotate 2s linear infinite;
-                        animation:rotate 2s linear infinite;
-                        width:50px;
-                        height:50px
-                    }
-                    .el-spinner-inner .path {
-                        stroke:#ececec;
-                        stroke-linecap:round;
-                        -webkit-animation:dash 1.5s ease-in-out infinite;
-                        animation:dash 1.5s ease-in-out infinite
-                    }
-                    @-webkit-keyframes rotate {
-                        100% {
-                        -webkit-transform:rotate(360deg);
-                        transform:rotate(360deg)
-                    }
-                    }@keyframes rotate {
-                        100% {
-                        -webkit-transform:rotate(360deg);
-                        transform:rotate(360deg)
-                    }
-                    }@-webkit-keyframes dash {
-                        0% {
-                        stroke-dasharray:1,150;
-                        stroke-dashoffset:0
-                    }
-                    50% {
-                        stroke-dasharray:90,150;
-                        stroke-dashoffset:-35
-                    }
-                    100% {
-                        stroke-dasharray:90,150;
-                        stroke-dashoffset:-124
-                    }
-                    }@keyframes dash {
-                        0% {
-                        stroke-dasharray:1,150;
-                        stroke-dashoffset:0
-                    }
-                    50% {
-                        stroke-dasharray:90,150;
-                        stroke-dashoffset:-35
-                    }
-                    100% {
-                        stroke-dasharray:90,150;
-                        stroke-dashoffset:-124
-                    }
-                    }.el-message {
-                        min-width:380px;
-                        box-sizing:border-box;
-                        border-radius:4px;
-                        border-width:1px;
-                        border-style:solid;
-                        border-color:#ebeef5;
-                        position:fixed;
-                        left:50%;
-                        top:20px;
-                        -webkit-transform:translateX(-50%);
-                        transform:translateX(-50%);
-                        background-color:#edf2fc;
-                        -webkit-transition:opacity .3s,top .4s,-webkit-transform .4s;
-                        transition:opacity .3s,top .4s,-webkit-transform .4s;
-                        transition:opacity .3s,transform .4s,top .4s;
-                        transition:opacity .3s,transform .4s,top .4s,-webkit-transform .4s;
-                        overflow:hidden;
-                        padding:15px 15px 15px 20px;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center
-                    }
-                    .el-message.is-center {
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center
-                    }
-                    .el-message.is-closable .el-message__content {
-                        padding-right:16px
-                    }
-                    .el-message p {
-                        margin:0
-                    }
-                    .el-message--info .el-message__content {
-                        color:#909399
-                    }
-                    .el-message--success {
-                        background-color:#f0f9eb;
-                        border-color:#e1f3d8
-                    }
-                    .el-message--success .el-message__content {
-                        color:#67c23a
-                    }
-                    .el-message--warning {
-                        background-color:#fdf6ec;
-                        border-color:#faecd8
-                    }
-                    .el-message--warning .el-message__content {
-                        color:#e6a23c
-                    }
-                    .el-message--error {
-                        background-color:#fef0f0;
-                        border-color:#fde2e2
-                    }
-                    .el-message--error .el-message__content {
-                        color:#f56c6c
-                    }
-                    .el-message__icon {
-                        margin-right:10px
-                    }
-                    .el-message__content {
-                        padding:0;
-                        font-size:14px;
-                        line-height:1
-                    }
-                    .el-message__content:focus {
-                        outline-width:0
-                    }
-                    .el-message__closeBtn {
-                        position:absolute;
-                        top:50%;
-                        right:15px;
-                        -webkit-transform:translateY(-50%);
-                        transform:translateY(-50%);
-                        cursor:pointer;
-                        color:#c0c4cc;
-                        font-size:16px
-                    }
-                    .el-message__closeBtn:focus {
-                        outline-width:0
-                    }
-                    .el-message__closeBtn:hover {
-                        color:#909399
-                    }
-                    .el-message .el-icon-success {
-                        color:#67c23a
-                    }
-                    .el-message .el-icon-error {
-                        color:#f56c6c
-                    }
-                    .el-message .el-icon-info {
-                        color:#909399
-                    }
-                    .el-message .el-icon-warning {
-                        color:#e6a23c
-                    }
-                    .el-message-fade-enter,.el-message-fade-leave-active {
-                        opacity:0;
-                        -webkit-transform:translate(-50%,-100%);
-                        transform:translate(-50%,-100%)
                     }
                     .el-badge {
                         position:relative;
@@ -23309,10 +13828,6 @@ class ButtonFunction:
                         right:10px;
                         -webkit-transform:translateY(-50%) translateX(100%);
                         transform:translateY(-50%) translateX(100%)
-                    }
-                    .el-rate__icon,.el-rate__item {
-                        position:relative;
-                        display:inline-block
                     }
                     .el-badge__content.is-fixed.is-dot {
                         right:5px
@@ -23339,2408 +13854,15 @@ class ButtonFunction:
                     .el-badge__content--danger {
                         background-color:#f56c6c
                     }
-                    .el-card {
-                        border-radius:4px;
-                        border:1px solid #ebeef5;
-                        background-color:#fff;
-                        overflow:hidden;
-                        color:#303133;
-                        -webkit-transition:.3s;
-                        transition:.3s
-                    }
-                    .el-card.is-always-shadow,.el-card.is-hover-shadow:focus,.el-card.is-hover-shadow:hover {
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1)
-                    }
-                    .el-card__header {
-                        padding:18px 20px;
-                        border-bottom:1px solid #ebeef5;
-                        box-sizing:border-box
-                    }
-                    .el-card__body,.el-main {
-                        padding:20px
-                    }
-                    .el-rate {
-                        height:20px;
-                        line-height:1
-                    }
-                    .el-rate:active,.el-rate:focus {
-                        outline-width:0
-                    }
-                    .el-rate__item {
-                        font-size:0;
-                        vertical-align:middle
-                    }
-                    .el-rate__icon {
-                        font-size:18px;
-                        margin-right:6px;
-                        color:#c0c4cc;
-                        -webkit-transition:.3s;
-                        transition:.3s
-                    }
-                    .el-rate__decimal,.el-rate__icon .path2 {
-                        position:absolute;
-                        top:0;
-                        left:0
-                    }
-                    .el-rate__icon.hover {
-                        -webkit-transform:scale(1.15);
-                        transform:scale(1.15)
-                    }
-                    .el-rate__decimal {
-                        display:inline-block;
-                        overflow:hidden
-                    }
-                    .el-step.is-vertical,.el-steps {
-                        display:-webkit-box;
-                        display:-ms-flexbox
-                    }
-                    .el-rate__text {
-                        font-size:14px;
-                        vertical-align:middle
-                    }
-                    .el-steps {
-                        display:flex
-                    }
-                    .el-steps--simple {
-                        padding:13px 8%;
-                        border-radius:4px;
-                        background:#f5f7fa
-                    }
-                    .el-steps--horizontal {
-                        white-space:nowrap
-                    }
-                    .el-steps--vertical {
-                        height:100%;
-                        -webkit-box-orient:vertical;
-                        -webkit-box-direction:normal;
-                        -ms-flex-flow:column;
-                        flex-flow:column
-                    }
-                    .el-step {
-                        position:relative;
-                        -ms-flex-negative:1;
-                        flex-shrink:1
-                    }
-                    .el-step:last-of-type .el-step__line {
-                        display:none
-                    }
-                    .el-step:last-of-type.is-flex {
-                        -ms-flex-preferred-size:auto!important;
-                        flex-basis:auto!important;
-                        -ms-flex-negative:0;
-                        flex-shrink:0;
-                        -webkit-box-flex:0;
-                        -ms-flex-positive:0;
-                        flex-grow:0
-                    }
-                    .el-step:last-of-type .el-step__description,.el-step:last-of-type .el-step__main {
-                        padding-right:0
-                    }
-                    .el-step__head {
-                        position:relative;
-                        width:100%
-                    }
-                    .el-step__head.is-process {
-                        color:#303133;
-                        border-color:#303133
-                    }
-                    .el-step__head.is-wait {
-                        color:#c0c4cc;
-                        border-color:#c0c4cc
-                    }
-                    .el-step__head.is-success {
-                        color:#67c23a;
-                        border-color:#67c23a
-                    }
-                    .el-step__head.is-error {
-                        color:#f56c6c;
-                        border-color:#f56c6c
-                    }
-                    .el-step__head.is-finish {
-                        color:#409eff;
-                        border-color:#409eff
-                    }
-                    .el-step__icon {
-                        position:relative;
-                        z-index:1;
-                        display:-webkit-inline-box;
-                        display:-ms-inline-flexbox;
-                        display:inline-flex;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        width:24px;
-                        height:24px;
-                        font-size:14px;
-                        box-sizing:border-box;
-                        background:#fff;
-                        -webkit-transition:.15s ease-out;
-                        transition:.15s ease-out
-                    }
-                    .el-step.is-horizontal,.el-step__icon-inner {
-                        display:inline-block
-                    }
-                    .el-step__icon.is-text {
-                        border-radius:50%;
-                        border:2px solid;
-                        border-color:inherit
-                    }
-                    .el-step__icon.is-icon {
-                        width:40px
-                    }
-                    .el-step__icon-inner {
-                        -webkit-user-select:none;
-                        user-select:none;
-                        text-align:center;
-                        font-weight:700;
-                        line-height:1;
-                        color:inherit
-                    }
-                    .el-step__icon-inner[class*=el-icon]:not(.is-status) {
-                        font-size:25px;
-                        font-weight:400
-                    }
-                    .el-step__icon-inner.is-status {
-                        -webkit-transform:translateY(1px);
-                        transform:translateY(1px)
-                    }
-                    .el-step__line {
-                        position:absolute;
-                        border-color:inherit;
-                        background-color:#c0c4cc
-                    }
-                    .el-step__line-inner {
-                        display:block;
-                        border-width:1px;
-                        border-style:solid;
-                        border-color:inherit;
-                        -webkit-transition:.15s ease-out;
-                        transition:.15s ease-out;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        width:0;
-                        height:0
-                    }
-                    .el-step__main {
-                        white-space:normal;
-                        text-align:left
-                    }
-                    .el-step__title {
-                        font-size:16px;
-                        line-height:38px
-                    }
-                    .el-step__title.is-process {
-                        font-weight:700;
-                        color:#303133
-                    }
-                    .el-step__title.is-wait {
-                        color:#c0c4cc
-                    }
-                    .el-step__title.is-success {
-                        color:#67c23a
-                    }
-                    .el-step__title.is-error {
-                        color:#f56c6c
-                    }
-                    .el-step__title.is-finish {
-                        color:#409eff
-                    }
-                    .el-step__description {
-                        padding-right:10%;
-                        margin-top:-5px;
-                        font-size:12px;
-                        line-height:20px;
-                        font-weight:400
-                    }
-                    .el-step__description.is-process {
-                        color:#303133
-                    }
-                    .el-step__description.is-wait {
-                        color:#c0c4cc
-                    }
-                    .el-step__description.is-success {
-                        color:#67c23a
-                    }
-                    .el-step__description.is-error {
-                        color:#f56c6c
-                    }
-                    .el-step__description.is-finish {
-                        color:#409eff
-                    }
-                    .el-step.is-horizontal .el-step__line {
-                        height:2px;
-                        top:11px;
-                        left:0;
-                        right:0
-                    }
-                    .el-step.is-vertical {
-                        display:flex
-                    }
-                    .el-step.is-vertical .el-step__head {
-                        -webkit-box-flex:0;
-                        -ms-flex-positive:0;
-                        flex-grow:0;
-                        width:24px
-                    }
-                    .el-step.is-vertical .el-step__main {
-                        padding-left:10px;
-                        -webkit-box-flex:1;
-                        -ms-flex-positive:1;
-                        flex-grow:1
-                    }
-                    .el-step.is-vertical .el-step__title {
-                        line-height:24px;
-                        padding-bottom:8px
-                    }
-                    .el-step.is-vertical .el-step__line {
-                        width:2px;
-                        top:0;
-                        bottom:0;
-                        left:11px
-                    }
-                    .el-step.is-vertical .el-step__icon.is-icon {
-                        width:24px
-                    }
-                    .el-step.is-center .el-step__head,.el-step.is-center .el-step__main {
-                        text-align:center
-                    }
-                    .el-step.is-center .el-step__description {
-                        padding-left:20%;
-                        padding-right:20%
-                    }
-                    .el-step.is-center .el-step__line {
-                        left:50%;
-                        right:-50%
-                    }
-                    .el-step.is-simple {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center
-                    }
-                    .el-step.is-simple .el-step__head {
-                        width:auto;
-                        font-size:0;
-                        padding-right:10px
-                    }
-                    .el-step.is-simple .el-step__icon {
-                        background:0 0;
-                        width:16px;
-                        height:16px;
-                        font-size:12px
-                    }
-                    .el-step.is-simple .el-step__icon-inner[class*=el-icon]:not(.is-status) {
-                        font-size:18px
-                    }
-                    .el-step.is-simple .el-step__icon-inner.is-status {
-                        -webkit-transform:scale(.8) translateY(1px);
-                        transform:scale(.8) translateY(1px)
-                    }
-                    .el-step.is-simple .el-step__main {
-                        position:relative;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-align:stretch;
-                        -ms-flex-align:stretch;
-                        align-items:stretch;
-                        -webkit-box-flex:1;
-                        -ms-flex-positive:1;
-                        flex-grow:1
-                    }
-                    .el-step.is-simple .el-step__title {
-                        font-size:16px;
-                        line-height:20px
-                    }
-                    .el-step.is-simple:not(:last-of-type) .el-step__title {
-                        max-width:50%;
-                        word-break:break-all
-                    }
-                    .el-step.is-simple .el-step__arrow {
-                        -webkit-box-flex:1;
-                        -ms-flex-positive:1;
-                        flex-grow:1;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center
-                    }
-                    .el-step.is-simple .el-step__arrow::after,.el-step.is-simple .el-step__arrow::before {
-                        content:'';
-                        display:inline-block;
-                        position:absolute;
-                        height:15px;
-                        width:1px;
-                        background:#c0c4cc
-                    }
-                    .el-step.is-simple .el-step__arrow::before {
-                        -webkit-transform:rotate(-45deg) translateY(-4px);
-                        transform:rotate(-45deg) translateY(-4px);
-                        -webkit-transform-origin:0 0;
-                        transform-origin:0 0
-                    }
-                    .el-step.is-simple .el-step__arrow::after {
-                        -webkit-transform:rotate(45deg) translateY(4px);
-                        transform:rotate(45deg) translateY(4px);
-                        -webkit-transform-origin:100% 100%;
-                        transform-origin:100% 100%
-                    }
-                    .el-step.is-simple:last-of-type .el-step__arrow {
-                        display:none
-                    }
-                    .el-carousel {
-                        position:relative
-                    }
-                    .el-carousel--horizontal {
-                        overflow-x:hidden
-                    }
-                    .el-carousel--vertical {
-                        overflow-y:hidden
-                    }
-                    .el-carousel__container {
-                        position:relative;
-                        height:300px
-                    }
-                    .el-carousel__arrow {
-                        border:none;
-                        outline:0;
-                        padding:0;
-                        margin:0;
-                        height:36px;
-                        width:36px;
-                        cursor:pointer;
-                        -webkit-transition:.3s;
-                        transition:.3s;
-                        border-radius:50%;
-                        background-color:rgba(31,45,61,.11);
-                        color:#fff;
-                        position:absolute;
-                        top:50%;
-                        z-index:10;
-                        -webkit-transform:translateY(-50%);
-                        transform:translateY(-50%);
-                        text-align:center;
-                        font-size:12px
-                    }
-                    .el-carousel__arrow--left {
-                        left:16px
-                    }
-                    .el-carousel__arrow:hover {
-                        background-color:rgba(31,45,61,.23)
-                    }
-                    .el-carousel__arrow i {
-                        cursor:pointer
-                    }
-                    .el-carousel__indicators {
-                        position:absolute;
-                        list-style:none;
-                        margin:0;
-                        padding:0;
-                        z-index:2
-                    }
-                    .el-carousel__indicators--horizontal {
-                        bottom:0;
-                        left:50%;
-                        -webkit-transform:translateX(-50%);
-                        transform:translateX(-50%)
-                    }
-                    .el-carousel__indicators--vertical {
-                        right:0;
-                        top:50%;
-                        -webkit-transform:translateY(-50%);
-                        transform:translateY(-50%)
-                    }
-                    .el-carousel__indicators--outside {
-                        bottom:26px;
-                        text-align:center;
-                        position:static;
-                        -webkit-transform:none;
-                        transform:none
-                    }
-                    .el-carousel__indicators--outside .el-carousel__indicator:hover button {
-                        opacity:.64
-                    }
-                    .el-carousel__indicators--outside button {
-                        background-color:#c0c4cc;
-                        opacity:.24
-                    }
-                    .el-carousel__indicators--labels {
-                        left:0;
-                        right:0;
-                        -webkit-transform:none;
-                        transform:none;
-                        text-align:center
-                    }
-                    .el-carousel__indicators--labels .el-carousel__button {
-                        height:auto;
-                        width:auto;
-                        padding:2px 18px;
-                        font-size:12px
-                    }
-                    .el-carousel__indicators--labels .el-carousel__indicator {
-                        padding:6px 4px
-                    }
-                    .el-carousel__indicator {
-                        background-color:transparent;
-                        cursor:pointer
-                    }
-                    .el-carousel__indicator:hover button {
-                        opacity:.72
-                    }
-                    .el-carousel__indicator--horizontal {
-                        display:inline-block;
-                        padding:12px 4px
-                    }
-                    .el-carousel__indicator--vertical {
-                        padding:4px 12px
-                    }
-                    .el-carousel__indicator--vertical .el-carousel__button {
-                        width:2px;
-                        height:15px
-                    }
-                    .el-carousel__indicator.is-active button {
-                        opacity:1
-                    }
-                    .el-carousel__button {
-                        display:block;
-                        opacity:.48;
-                        width:30px;
-                        height:2px;
-                        background-color:#fff;
-                        border:none;
-                        outline:0;
-                        padding:0;
-                        margin:0;
-                        cursor:pointer;
-                        -webkit-transition:.3s;
-                        transition:.3s
-                    }
-                    .el-carousel__item,.el-carousel__mask {
-                        height:100%;
-                        position:absolute;
-                        top:0;
-                        left:0
-                    }
-                    .carousel-arrow-left-enter,.carousel-arrow-left-leave-active {
-                        -webkit-transform:translateY(-50%) translateX(-10px);
-                        transform:translateY(-50%) translateX(-10px);
-                        opacity:0
-                    }
-                    .carousel-arrow-right-enter,.carousel-arrow-right-leave-active {
-                        -webkit-transform:translateY(-50%) translateX(10px);
-                        transform:translateY(-50%) translateX(10px);
-                        opacity:0
-                    }
-                    .el-carousel__item {
-                        width:100%;
-                        display:inline-block;
-                        overflow:hidden;
-                        z-index:0
-                    }
-                    .el-carousel__item.is-active {
-                        z-index:2
-                    }
-                    .el-carousel__item.is-animating {
-                        -webkit-transition:-webkit-transform .4s ease-in-out;
-                        transition:-webkit-transform .4s ease-in-out;
-                        transition:transform .4s ease-in-out;
-                        transition:transform .4s ease-in-out,-webkit-transform .4s ease-in-out
-                    }
-                    .el-carousel__item--card {
-                        width:50%;
-                        -webkit-transition:-webkit-transform .4s ease-in-out;
-                        transition:-webkit-transform .4s ease-in-out;
-                        transition:transform .4s ease-in-out;
-                        transition:transform .4s ease-in-out,-webkit-transform .4s ease-in-out
-                    }
-                    .el-carousel__item--card.is-in-stage {
-                        cursor:pointer;
-                        z-index:1
-                    }
-                    .el-carousel__item--card.is-in-stage.is-hover .el-carousel__mask,.el-carousel__item--card.is-in-stage:hover .el-carousel__mask {
-                        opacity:.12
-                    }
-                    .el-carousel__item--card.is-active {
-                        z-index:2
-                    }
-                    .el-carousel__mask {
-                        width:100%;
-                        background-color:#fff;
-                        opacity:.24;
-                        -webkit-transition:.2s;
-                        transition:.2s
-                    }
-                    .fade-in-linear-enter-active,.fade-in-linear-leave-active {
-                        -webkit-transition:opacity .2s linear;
-                        transition:opacity .2s linear
-                    }
-                    .fade-in-linear-enter,.fade-in-linear-leave,.fade-in-linear-leave-active {
-                        opacity:0
-                    }
-                    .el-fade-in-linear-enter-active,.el-fade-in-linear-leave-active {
-                        -webkit-transition:opacity .2s linear;
-                        transition:opacity .2s linear
-                    }
-                    .el-fade-in-linear-enter,.el-fade-in-linear-leave,.el-fade-in-linear-leave-active {
-                        opacity:0
-                    }
-                    .el-fade-in-enter-active,.el-fade-in-leave-active {
-                        -webkit-transition:all .3s cubic-bezier(.55,0,.1,1);
-                        transition:all .3s cubic-bezier(.55,0,.1,1)
-                    }
-                    .el-fade-in-enter,.el-fade-in-leave-active {
-                        opacity:0
-                    }
-                    .el-zoom-in-center-enter-active,.el-zoom-in-center-leave-active {
-                        -webkit-transition:all .3s cubic-bezier(.55,0,.1,1);
-                        transition:all .3s cubic-bezier(.55,0,.1,1)
-                    }
-                    .el-zoom-in-center-enter,.el-zoom-in-center-leave-active {
-                        opacity:0;
-                        -webkit-transform:scaleX(0);
-                        transform:scaleX(0)
-                    }
-                    .el-zoom-in-top-enter-active,.el-zoom-in-top-leave-active {
-                        opacity:1;
-                        -webkit-transform:scaleY(1);
-                        transform:scaleY(1);
-                        -webkit-transition:opacity .3s cubic-bezier(.23,1,.32,1),-webkit-transform .3s cubic-bezier(.23,1,.32,1);
-                        transition:opacity .3s cubic-bezier(.23,1,.32,1),-webkit-transform .3s cubic-bezier(.23,1,.32,1);
-                        transition:transform .3s cubic-bezier(.23,1,.32,1),opacity .3s cubic-bezier(.23,1,.32,1);
-                        transition:transform .3s cubic-bezier(.23,1,.32,1),opacity .3s cubic-bezier(.23,1,.32,1),-webkit-transform .3s cubic-bezier(.23,1,.32,1);
-                        -webkit-transform-origin:center top;
-                        transform-origin:center top
-                    }
-                    .el-zoom-in-top-enter,.el-zoom-in-top-leave-active {
-                        opacity:0;
-                        -webkit-transform:scaleY(0);
-                        transform:scaleY(0)
-                    }
-                    .el-zoom-in-bottom-enter-active,.el-zoom-in-bottom-leave-active {
-                        opacity:1;
-                        -webkit-transform:scaleY(1);
-                        transform:scaleY(1);
-                        -webkit-transition:opacity .3s cubic-bezier(.23,1,.32,1),-webkit-transform .3s cubic-bezier(.23,1,.32,1);
-                        transition:opacity .3s cubic-bezier(.23,1,.32,1),-webkit-transform .3s cubic-bezier(.23,1,.32,1);
-                        transition:transform .3s cubic-bezier(.23,1,.32,1),opacity .3s cubic-bezier(.23,1,.32,1);
-                        transition:transform .3s cubic-bezier(.23,1,.32,1),opacity .3s cubic-bezier(.23,1,.32,1),-webkit-transform .3s cubic-bezier(.23,1,.32,1);
-                        -webkit-transform-origin:center bottom;
-                        transform-origin:center bottom
-                    }
-                    .el-zoom-in-bottom-enter,.el-zoom-in-bottom-leave-active {
-                        opacity:0;
-                        -webkit-transform:scaleY(0);
-                        transform:scaleY(0)
-                    }
-                    .el-zoom-in-left-enter-active,.el-zoom-in-left-leave-active {
-                        opacity:1;
-                        -webkit-transform:scale(1,1);
-                        transform:scale(1,1);
-                        -webkit-transition:opacity .3s cubic-bezier(.23,1,.32,1),-webkit-transform .3s cubic-bezier(.23,1,.32,1);
-                        transition:opacity .3s cubic-bezier(.23,1,.32,1),-webkit-transform .3s cubic-bezier(.23,1,.32,1);
-                        transition:transform .3s cubic-bezier(.23,1,.32,1),opacity .3s cubic-bezier(.23,1,.32,1);
-                        transition:transform .3s cubic-bezier(.23,1,.32,1),opacity .3s cubic-bezier(.23,1,.32,1),-webkit-transform .3s cubic-bezier(.23,1,.32,1);
-                        -webkit-transform-origin:top left;
-                        transform-origin:top left
-                    }
-                    .el-zoom-in-left-enter,.el-zoom-in-left-leave-active {
-                        opacity:0;
-                        -webkit-transform:scale(.45,.45);
-                        transform:scale(.45,.45)
-                    }
-                    .collapse-transition {
-                        -webkit-transition:.3s height ease-in-out,.3s padding-top ease-in-out,.3s padding-bottom ease-in-out;
-                        transition:.3s height ease-in-out,.3s padding-top ease-in-out,.3s padding-bottom ease-in-out
-                    }
-                    .horizontal-collapse-transition {
-                        -webkit-transition:.3s width ease-in-out,.3s padding-left ease-in-out,.3s padding-right ease-in-out;
-                        transition:.3s width ease-in-out,.3s padding-left ease-in-out,.3s padding-right ease-in-out
-                    }
-                    .el-list-enter-active,.el-list-leave-active {
-                        -webkit-transition:all 1s;
-                        transition:all 1s
-                    }
-                    .el-list-enter,.el-list-leave-active {
-                        opacity:0;
-                        -webkit-transform:translateY(-30px);
-                        transform:translateY(-30px)
-                    }
-                    .el-opacity-transition {
-                        -webkit-transition:opacity .3s cubic-bezier(.55,0,.1,1);
-                        transition:opacity .3s cubic-bezier(.55,0,.1,1)
-                    }
-                    .el-collapse {
-                        border-top:1px solid #ebeef5;
-                        border-bottom:1px solid #ebeef5
-                    }
-                    .el-collapse-item.is-disabled .el-collapse-item__header {
-                        color:#bbb;
-                        cursor:not-allowed
-                    }
-                    .el-collapse-item__header {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        height:48px;
-                        line-height:48px;
-                        background-color:#fff;
-                        color:#303133;
-                        cursor:pointer;
-                        border-bottom:1px solid #ebeef5;
-                        font-size:13px;
-                        font-weight:500;
-                        -webkit-transition:border-bottom-color .3s;
-                        transition:border-bottom-color .3s;
-                        outline:0
-                    }
-                    .el-collapse-item__arrow {
-                        margin:0 8px 0 auto;
-                        -webkit-transition:-webkit-transform .3s;
-                        transition:-webkit-transform .3s;
-                        transition:transform .3s;
-                        transition:transform .3s,-webkit-transform .3s;
-                        font-weight:300
-                    }
-                    .el-collapse-item__arrow.is-active {
-                        -webkit-transform:rotate(90deg);
-                        transform:rotate(90deg)
-                    }
-                    .el-collapse-item__header.focusing:focus:not(:hover) {
-                        color:#409eff
-                    }
-                    .el-collapse-item__header.is-active {
-                        border-bottom-color:transparent
-                    }
-                    .el-collapse-item__wrap {
-                        will-change:height;
-                        background-color:#fff;
-                        overflow:hidden;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        border-bottom:1px solid #ebeef5
-                    }
-                    .el-cascader__search-input,.el-cascader__tags,.el-tag {
-                        -webkit-box-sizing:border-box
-                    }
-                    .el-collapse-item__content {
-                        padding-bottom:25px;
-                        font-size:13px;
-                        color:#303133;
-                        line-height:1.769230769230769
-                    }
-                    .el-collapse-item:last-child {
-                        margin-bottom:-1px
-                    }
-                    .el-popper .popper__arrow,.el-popper .popper__arrow::after {
-                        position:absolute;
-                        display:block;
-                        width:0;
-                        height:0;
-                        border-color:transparent;
-                        border-style:solid
-                    }
-                    .el-cascader,.el-tag {
-                        display:inline-block
-                    }
-                    .el-popper .popper__arrow {
-                        border-width:6px;
-                        -webkit-filter:drop-shadow(0 2px 12px rgba(0,0,0,.03));
-                        filter:drop-shadow(0 2px 12px rgba(0,0,0,.03))
-                    }
-                    .el-popper .popper__arrow::after {
-                        content:" ";
-                        border-width:6px
-                    }
-                    .el-popper[x-placement^=top] {
-                        margin-bottom:12px
-                    }
-                    .el-popper[x-placement^=top] .popper__arrow {
-                        bottom:-6px;
-                        left:50%;
-                        margin-right:3px;
-                        border-top-color:#ebeef5;
-                        border-bottom-width:0
-                    }
-                    .el-popper[x-placement^=top] .popper__arrow::after {
-                        bottom:1px;
-                        margin-left:-6px;
-                        border-top-color:#fff;
-                        border-bottom-width:0
-                    }
-                    .el-popper[x-placement^=bottom] {
-                        margin-top:12px
-                    }
-                    .el-popper[x-placement^=bottom] .popper__arrow {
-                        top:-6px;
-                        left:50%;
-                        margin-right:3px;
-                        border-top-width:0;
-                        border-bottom-color:#ebeef5
-                    }
-                    .el-popper[x-placement^=bottom] .popper__arrow::after {
-                        top:1px;
-                        margin-left:-6px;
-                        border-top-width:0;
-                        border-bottom-color:#fff
-                    }
-                    .el-popper[x-placement^=right] {
-                        margin-left:12px
-                    }
-                    .el-popper[x-placement^=right] .popper__arrow {
-                        top:50%;
-                        left:-6px;
-                        margin-bottom:3px;
-                        border-right-color:#ebeef5;
-                        border-left-width:0
-                    }
-                    .el-popper[x-placement^=right] .popper__arrow::after {
-                        bottom:-6px;
-                        left:1px;
-                        border-right-color:#fff;
-                        border-left-width:0
-                    }
-                    .el-popper[x-placement^=left] {
-                        margin-right:12px
-                    }
-                    .el-popper[x-placement^=left] .popper__arrow {
-                        top:50%;
-                        right:-6px;
-                        margin-bottom:3px;
-                        border-right-width:0;
-                        border-left-color:#ebeef5
-                    }
-                    .el-popper[x-placement^=left] .popper__arrow::after {
-                        right:1px;
-                        bottom:-6px;
-                        margin-left:-6px;
-                        border-right-width:0;
-                        border-left-color:#fff
-                    }
-                    .el-tag {
-                        background-color:#ecf5ff;
-                        border-color:#d9ecff;
-                        height:32px;
-                        padding:0 10px;
-                        line-height:30px;
-                        font-size:12px;
-                        color:#409eff;
-                        border-width:1px;
-                        border-style:solid;
-                        border-radius:4px;
-                        box-sizing:border-box;
-                        white-space:nowrap
-                    }
-                    .el-tag.is-hit {
-                        border-color:#409eff
-                    }
-                    .el-tag .el-tag__close {
-                        color:#409eff
-                    }
-                    .el-tag .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#409eff
-                    }
-                    .el-tag.el-tag--info {
-                        background-color:#f4f4f5;
-                        border-color:#e9e9eb;
-                        color:#909399
-                    }
-                    .el-tag.el-tag--info.is-hit {
-                        border-color:#909399
-                    }
-                    .el-tag.el-tag--info .el-tag__close {
-                        color:#909399
-                    }
-                    .el-tag.el-tag--info .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#909399
-                    }
-                    .el-tag.el-tag--success {
-                        background-color:#f0f9eb;
-                        border-color:#e1f3d8;
-                        color:#67c23a
-                    }
-                    .el-tag.el-tag--success.is-hit {
-                        border-color:#67c23a
-                    }
-                    .el-tag.el-tag--success .el-tag__close {
-                        color:#67c23a
-                    }
-                    .el-tag.el-tag--success .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#67c23a
-                    }
-                    .el-tag.el-tag--warning {
-                        background-color:#fdf6ec;
-                        border-color:#faecd8;
-                        color:#e6a23c
-                    }
-                    .el-tag.el-tag--warning.is-hit {
-                        border-color:#e6a23c
-                    }
-                    .el-tag.el-tag--warning .el-tag__close {
-                        color:#e6a23c
-                    }
-                    .el-tag.el-tag--warning .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#e6a23c
-                    }
-                    .el-tag.el-tag--danger {
-                        background-color:#fef0f0;
-                        border-color:#fde2e2;
-                        color:#f56c6c
-                    }
-                    .el-tag.el-tag--danger.is-hit {
-                        border-color:#f56c6c
-                    }
-                    .el-tag.el-tag--danger .el-tag__close {
-                        color:#f56c6c
-                    }
-                    .el-tag.el-tag--danger .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#f56c6c
-                    }
-                    .el-tag .el-icon-close {
-                        border-radius:50%;
-                        text-align:center;
-                        position:relative;
-                        cursor:pointer;
-                        font-size:12px;
-                        height:16px;
-                        width:16px;
-                        line-height:16px;
-                        vertical-align:middle;
-                        top:-1px;
-                        right:-5px
-                    }
-                    .el-tag .el-icon-close::before {
-                        display:block
-                    }
-                    .el-tag--dark {
-                        background-color:#409eff;
-                        border-color:#409eff;
-                        color:#fff
-                    }
-                    .el-tag--dark.is-hit {
-                        border-color:#409eff
-                    }
-                    .el-tag--dark .el-tag__close {
-                        color:#fff
-                    }
-                    .el-tag--dark .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#66b1ff
-                    }
-                    .el-tag--dark.el-tag--info {
-                        background-color:#909399;
-                        border-color:#909399;
-                        color:#fff
-                    }
-                    .el-tag--dark.el-tag--info.is-hit {
-                        border-color:#909399
-                    }
-                    .el-tag--dark.el-tag--info .el-tag__close {
-                        color:#fff
-                    }
-                    .el-tag--dark.el-tag--info .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#a6a9ad
-                    }
-                    .el-tag--dark.el-tag--success {
-                        background-color:#67c23a;
-                        border-color:#67c23a;
-                        color:#fff
-                    }
-                    .el-tag--dark.el-tag--success.is-hit {
-                        border-color:#67c23a
-                    }
-                    .el-tag--dark.el-tag--success .el-tag__close {
-                        color:#fff
-                    }
-                    .el-tag--dark.el-tag--success .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#85ce61
-                    }
-                    .el-tag--dark.el-tag--warning {
-                        background-color:#e6a23c;
-                        border-color:#e6a23c;
-                        color:#fff
-                    }
-                    .el-tag--dark.el-tag--warning.is-hit {
-                        border-color:#e6a23c
-                    }
-                    .el-tag--dark.el-tag--warning .el-tag__close {
-                        color:#fff
-                    }
-                    .el-tag--dark.el-tag--warning .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#ebb563
-                    }
-                    .el-tag--dark.el-tag--danger {
-                        background-color:#f56c6c;
-                        border-color:#f56c6c;
-                        color:#fff
-                    }
-                    .el-tag--dark.el-tag--danger.is-hit {
-                        border-color:#f56c6c
-                    }
-                    .el-tag--dark.el-tag--danger .el-tag__close {
-                        color:#fff
-                    }
-                    .el-tag--dark.el-tag--danger .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#f78989
-                    }
-                    .el-tag--plain {
-                        background-color:#fff;
-                        border-color:#b3d8ff;
-                        color:#409eff
-                    }
-                    .el-tag--plain.is-hit {
-                        border-color:#409eff
-                    }
-                    .el-tag--plain .el-tag__close {
-                        color:#409eff
-                    }
-                    .el-tag--plain .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#409eff
-                    }
-                    .el-tag--plain.el-tag--info {
-                        background-color:#fff;
-                        border-color:#d3d4d6;
-                        color:#909399
-                    }
-                    .el-tag--plain.el-tag--info.is-hit {
-                        border-color:#909399
-                    }
-                    .el-tag--plain.el-tag--info .el-tag__close {
-                        color:#909399
-                    }
-                    .el-tag--plain.el-tag--info .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#909399
-                    }
-                    .el-tag--plain.el-tag--success {
-                        background-color:#fff;
-                        border-color:#c2e7b0;
-                        color:#67c23a
-                    }
-                    .el-tag--plain.el-tag--success.is-hit {
-                        border-color:#67c23a
-                    }
-                    .el-tag--plain.el-tag--success .el-tag__close {
-                        color:#67c23a
-                    }
-                    .el-tag--plain.el-tag--success .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#67c23a
-                    }
-                    .el-tag--plain.el-tag--warning {
-                        background-color:#fff;
-                        border-color:#f5dab1;
-                        color:#e6a23c
-                    }
-                    .el-tag--plain.el-tag--warning.is-hit {
-                        border-color:#e6a23c
-                    }
-                    .el-tag--plain.el-tag--warning .el-tag__close {
-                        color:#e6a23c
-                    }
-                    .el-tag--plain.el-tag--warning .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#e6a23c
-                    }
-                    .el-tag--plain.el-tag--danger {
-                        background-color:#fff;
-                        border-color:#fbc4c4;
-                        color:#f56c6c
-                    }
-                    .el-tag--plain.el-tag--danger.is-hit {
-                        border-color:#f56c6c
-                    }
-                    .el-tag--plain.el-tag--danger .el-tag__close {
-                        color:#f56c6c
-                    }
-                    .el-tag--plain.el-tag--danger .el-tag__close:hover {
-                        color:#fff;
-                        background-color:#f56c6c
-                    }
-                    .el-tag--medium {
-                        height:28px;
-                        line-height:26px
-                    }
-                    .el-tag--medium .el-icon-close {
-                        -webkit-transform:scale(.8);
-                        transform:scale(.8)
-                    }
-                    .el-tag--small {
-                        height:24px;
-                        padding:0 8px;
-                        line-height:22px
-                    }
-                    .el-tag--small .el-icon-close {
-                        -webkit-transform:scale(.8);
-                        transform:scale(.8)
-                    }
-                    .el-tag--mini {
-                        height:20px;
-                        padding:0 5px;
-                        line-height:19px
-                    }
-                    .el-tag--mini .el-icon-close {
-                        margin-left:-3px;
-                        -webkit-transform:scale(.7);
-                        transform:scale(.7)
-                    }
-                    .el-cascader {
-                        position:relative;
-                        font-size:14px;
-                        line-height:40px
-                    }
-                    .el-cascader:not(.is-disabled):hover .el-input__inner {
-                        cursor:pointer;
-                        border-color:#c0c4cc
-                    }
-                    .el-cascader .el-input .el-input__inner:focus,.el-cascader .el-input.is-focus .el-input__inner {
-                        border-color:#409eff
-                    }
-                    .el-cascader .el-input {
-                        cursor:pointer
-                    }
-                    .el-cascader .el-input .el-input__inner {
-                        text-overflow:ellipsis
-                    }
-                    .el-cascader .el-input .el-icon-arrow-down {
-                        -webkit-transition:-webkit-transform .3s;
-                        transition:-webkit-transform .3s;
-                        transition:transform .3s;
-                        transition:transform .3s,-webkit-transform .3s;
-                        font-size:14px
-                    }
-                    .el-cascader .el-input .el-icon-arrow-down.is-reverse {
-                        -webkit-transform:rotateZ(180deg);
-                        transform:rotateZ(180deg)
-                    }
-                    .el-cascader .el-input .el-icon-circle-close:hover {
-                        color:#909399
-                    }
-                    .el-cascader--medium {
-                        font-size:14px;
-                        line-height:36px
-                    }
-                    .el-cascader--small {
-                        font-size:13px;
-                        line-height:32px
-                    }
-                    .el-cascader--mini {
-                        font-size:12px;
-                        line-height:28px
-                    }
-                    .el-cascader.is-disabled .el-cascader__label {
-                        z-index:2;
-                        color:#c0c4cc
-                    }
-                    .el-cascader__dropdown {
-                        margin:5px 0;
-                        font-size:14px;
-                        background:#fff;
-                        border:1px solid #e4e7ed;
-                        border-radius:4px;
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1)
-                    }
-                    .el-cascader__tags {
-                        position:absolute;
-                        left:0;
-                        right:30px;
-                        top:50%;
-                        -webkit-transform:translateY(-50%);
-                        transform:translateY(-50%);
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -ms-flex-wrap:wrap;
-                        flex-wrap:wrap;
-                        line-height:normal;
-                        text-align:left;
-                        box-sizing:border-box
-                    }
-                    .el-cascader__tags .el-tag {
-                        display:-webkit-inline-box;
-                        display:-ms-inline-flexbox;
-                        display:inline-flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        max-width:100%;
-                        margin:2px 0 2px 6px;
-                        text-overflow:ellipsis;
-                        background:#f0f2f5
-                    }
-                    .el-cascader__tags .el-tag:not(.is-hit) {
-                        border-color:transparent
-                    }
-                    .el-cascader__tags .el-tag>span {
-                        -webkit-box-flex:1;
-                        -ms-flex:1;
-                        flex:1;
-                        overflow:hidden;
-                        text-overflow:ellipsis
-                    }
-                    .el-cascader__tags .el-tag .el-icon-close {
-                        -webkit-box-flex:0;
-                        -ms-flex:none;
-                        flex:none;
-                        background-color:#c0c4cc;
-                        color:#fff
-                    }
-                    .el-cascader__tags .el-tag .el-icon-close:hover {
-                        background-color:#909399
-                    }
-                    .el-cascader__suggestion-panel {
-                        border-radius:4px
-                    }
-                    .el-cascader__suggestion-list {
-                        max-height:204px;
-                        margin:0;
-                        padding:6px 0;
-                        font-size:14px;
-                        color:#606266;
-                        text-align:center
-                    }
-                    .el-cascader__suggestion-item {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-pack:justify;
-                        -ms-flex-pack:justify;
-                        justify-content:space-between;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        height:34px;
-                        padding:0 15px;
-                        text-align:left;
-                        outline:0;
-                        cursor:pointer
-                    }
-                    .el-cascader__suggestion-item:focus,.el-cascader__suggestion-item:hover {
-                        background:#f5f7fa
-                    }
-                    .el-cascader__suggestion-item.is-checked {
-                        color:#409eff;
-                        font-weight:700
-                    }
-                    .el-cascader__suggestion-item>span {
-                        margin-right:10px
-                    }
-                    .el-cascader__empty-text {
-                        margin:10px 0;
-                        color:#c0c4cc
-                    }
-                    .el-cascader__search-input {
-                        -webkit-box-flex:1;
-                        -ms-flex:1;
-                        flex:1;
-                        height:24px;
-                        min-width:60px;
-                        margin:2px 0 2px 15px;
-                        padding:0;
-                        color:#606266;
-                        border:none;
-                        outline:0;
-                        box-sizing:border-box
-                    }
-                    .el-cascader__search-input::-webkit-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-cascader__search-input:-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-cascader__search-input::-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-cascader__search-input::placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-color-predefine {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        font-size:12px;
-                        margin-top:8px;
-                        width:280px
-                    }
-                    .el-color-predefine__colors {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-flex:1;
-                        -ms-flex:1;
-                        flex:1;
-                        -ms-flex-wrap:wrap;
-                        flex-wrap:wrap
-                    }
-                    .el-color-predefine__color-selector {
-                        margin:0 0 8px 8px;
-                        width:20px;
-                        height:20px;
-                        border-radius:4px;
-                        cursor:pointer
-                    }
-                    .el-color-predefine__color-selector:nth-child(10n+1) {
-                        margin-left:0
-                    }
-                    .el-color-predefine__color-selector.selected {
-                        -webkit-box-shadow:0 0 3px 2px #409eff;
-                        box-shadow:0 0 3px 2px #409eff
-                    }
-                    .el-color-predefine__color-selector>div {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        height:100%;
-                        border-radius:3px
-                    }
-                    .el-color-predefine__color-selector.is-alpha {
-                        background-image:url(data:image/png;
-                        base64,iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAIAAADZF8uwAAAAGUlEQVQYV2M4gwH+YwCGIasIUwhT25BVBADtzYNYrHvv4gAAAABJRU5ErkJggg==)
-                    }
-                    .el-color-hue-slider {
-                        position:relative;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        width:280px;
-                        height:12px;
-                        background-color:red;
-                        padding:0 2px
-                    }
-                    .el-color-hue-slider__bar {
-                        position:relative;
-                        background:-webkit-gradient(linear,left top,right top,from(red),color-stop(17%,#ff0),color-stop(33%,#0f0),color-stop(50%,#0ff),color-stop(67%,#00f),color-stop(83%,#f0f),to(red));
-                        background:linear-gradient(to right,red 0,#ff0 17%,#0f0 33%,#0ff 50%,#00f 67%,#f0f 83%,red 100%);
-                        height:100%
-                    }
-                    .el-color-hue-slider__thumb {
-                        position:absolute;
-                        cursor:pointer;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        left:0;
-                        top:0;
-                        width:4px;
-                        height:100%;
-                        border-radius:1px;
-                        background:#fff;
-                        border:1px solid #f0f0f0;
-                        -webkit-box-shadow:0 0 2px rgba(0,0,0,.6);
-                        box-shadow:0 0 2px rgba(0,0,0,.6);
-                        z-index:1
-                    }
-                    .el-color-hue-slider.is-vertical {
-                        width:12px;
-                        height:180px;
-                        padding:2px 0
-                    }
-                    .el-color-hue-slider.is-vertical .el-color-hue-slider__bar {
-                        background:-webkit-gradient(linear,left top,left bottom,from(red),color-stop(17%,#ff0),color-stop(33%,#0f0),color-stop(50%,#0ff),color-stop(67%,#00f),color-stop(83%,#f0f),to(red));
-                        background:linear-gradient(to bottom,red 0,#ff0 17%,#0f0 33%,#0ff 50%,#00f 67%,#f0f 83%,red 100%)
-                    }
-                    .el-color-hue-slider.is-vertical .el-color-hue-slider__thumb {
-                        left:0;
-                        top:0;
-                        width:100%;
-                        height:4px
-                    }
-                    .el-color-svpanel {
-                        position:relative;
-                        width:280px;
-                        height:180px
-                    }
-                    .el-color-svpanel__black,.el-color-svpanel__white {
-                        position:absolute;
-                        top:0;
-                        left:0;
-                        right:0;
-                        bottom:0
-                    }
-                    .el-color-svpanel__white {
-                        background:-webkit-gradient(linear,left top,right top,from(#fff),to(rgba(255,255,255,0)));
-                        background:linear-gradient(to right,#fff,rgba(255,255,255,0))
-                    }
-                    .el-color-svpanel__black {
-                        background:-webkit-gradient(linear,left bottom,left top,from(#000),to(rgba(0,0,0,0)));
-                        background:linear-gradient(to top,#000,rgba(0,0,0,0))
-                    }
-                    .el-color-svpanel__cursor {
-                        position:absolute
-                    }
-                    .el-color-svpanel__cursor>div {
-                        cursor:head;
-                        width:4px;
-                        height:4px;
-                        -webkit-box-shadow:0 0 0 1.5px #fff,inset 0 0 1px 1px rgba(0,0,0,.3),0 0 1px 2px rgba(0,0,0,.4);
-                        box-shadow:0 0 0 1.5px #fff,inset 0 0 1px 1px rgba(0,0,0,.3),0 0 1px 2px rgba(0,0,0,.4);
-                        border-radius:50%;
-                        -webkit-transform:translate(-2px,-2px);
-                        transform:translate(-2px,-2px)
-                    }
-                    .el-color-alpha-slider {
-                        position:relative;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        width:280px;
-                        height:12px;
-                        background:url(data:image/png;
-                        base64,iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAIAAADZF8uwAAAAGUlEQVQYV2M4gwH+YwCGIasIUwhT25BVBADtzYNYrHvv4gAAAABJRU5ErkJggg==)
-                    }
-                    .el-color-alpha-slider__bar {
-                        position:relative;
-                        background:-webkit-gradient(linear,left top,right top,from(rgba(255,255,255,0)),to(white));
-                        background:linear-gradient(to right,rgba(255,255,255,0) 0,#fff 100%);
-                        height:100%
-                    }
-                    .el-color-alpha-slider__thumb {
-                        position:absolute;
-                        cursor:pointer;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        left:0;
-                        top:0;
-                        width:4px;
-                        height:100%;
-                        border-radius:1px;
-                        background:#fff;
-                        border:1px solid #f0f0f0;
-                        -webkit-box-shadow:0 0 2px rgba(0,0,0,.6);
-                        box-shadow:0 0 2px rgba(0,0,0,.6);
-                        z-index:1
-                    }
-                    .el-color-alpha-slider.is-vertical {
-                        width:20px;
-                        height:180px
-                    }
-                    .el-color-alpha-slider.is-vertical .el-color-alpha-slider__bar {
-                        background:-webkit-gradient(linear,left top,left bottom,from(rgba(255,255,255,0)),to(white));
-                        background:linear-gradient(to bottom,rgba(255,255,255,0) 0,#fff 100%)
-                    }
-                    .el-color-alpha-slider.is-vertical .el-color-alpha-slider__thumb {
-                        left:0;
-                        top:0;
-                        width:100%;
-                        height:4px
-                    }
-                    .el-color-dropdown {
-                        width:300px
-                    }
-                    .el-color-dropdown__main-wrapper {
-                        margin-bottom:6px
-                    }
-                    .el-color-dropdown__main-wrapper::after {
-                        display:table;
-                        clear:both
-                    }
-                    .el-color-dropdown__btns {
-                        margin-top:6px;
-                        text-align:right
-                    }
-                    .el-color-dropdown__value {
-                        float:left;
-                        line-height:26px;
-                        font-size:12px;
-                        color:#000;
-                        width:160px
-                    }
-                    .el-color-dropdown__btn {
-                        border:1px solid #dcdcdc;
-                        color:#333;
-                        line-height:24px;
-                        border-radius:2px;
-                        padding:0 20px;
-                        cursor:pointer;
-                        background-color:transparent;
-                        outline:0;
-                        font-size:12px
-                    }
-                    .el-color-dropdown__btn[disabled] {
-                        color:#ccc;
-                        cursor:not-allowed
-                    }
-                    .el-color-dropdown__btn:hover {
-                        color:#409eff;
-                        border-color:#409eff
-                    }
-                    .el-color-dropdown__link-btn {
-                        cursor:pointer;
-                        color:#409eff;
-                        text-decoration:none;
-                        padding:15px;
-                        font-size:12px
-                    }
-                    .el-color-dropdown__link-btn:hover {
-                        color:tint(#409eff,20%)
-                    }
-                    .el-color-picker {
-                        display:inline-block;
-                        position:relative;
-                        line-height:normal;
-                        height:40px
-                    }
-                    .el-color-picker.is-disabled .el-color-picker__trigger {
-                        cursor:not-allowed
-                    }
-                    .el-color-picker--medium {
-                        height:36px
-                    }
-                    .el-color-picker--medium .el-color-picker__trigger {
-                        height:36px;
-                        width:36px
-                    }
-                    .el-color-picker--medium .el-color-picker__mask {
-                        height:34px;
-                        width:34px
-                    }
-                    .el-color-picker--small {
-                        height:32px
-                    }
-                    .el-color-picker--small .el-color-picker__trigger {
-                        height:32px;
-                        width:32px
-                    }
-                    .el-color-picker--small .el-color-picker__mask {
-                        height:30px;
-                        width:30px
-                    }
-                    .el-color-picker--small .el-color-picker__empty,.el-color-picker--small .el-color-picker__icon {
-                        -webkit-transform:translate3d(-50%,-50%,0) scale(.8);
-                        transform:translate3d(-50%,-50%,0) scale(.8)
-                    }
-                    .el-color-picker--mini {
-                        height:28px
-                    }
-                    .el-color-picker--mini .el-color-picker__trigger {
-                        height:28px;
-                        width:28px
-                    }
-                    .el-color-picker--mini .el-color-picker__mask {
-                        height:26px;
-                        width:26px
-                    }
-                    .el-color-picker--mini .el-color-picker__empty,.el-color-picker--mini .el-color-picker__icon {
-                        -webkit-transform:translate3d(-50%,-50%,0) scale(.8);
-                        transform:translate3d(-50%,-50%,0) scale(.8)
-                    }
-                    .el-color-picker__mask {
-                        height:38px;
-                        width:38px;
-                        border-radius:4px;
-                        position:absolute;
-                        top:1px;
-                        left:1px;
-                        z-index:1;
-                        cursor:not-allowed;
-                        background-color:rgba(255,255,255,.7)
-                    }
-                    .el-color-picker__trigger {
-                        display:inline-block;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        height:40px;
-                        width:40px;
-                        padding:4px;
-                        border:1px solid #e6e6e6;
-                        border-radius:4px;
-                        font-size:0;
-                        position:relative;
-                        cursor:pointer
-                    }
-                    .el-color-picker__color {
-                        position:relative;
-                        display:block;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        border:1px solid #999;
-                        border-radius:2px;
-                        width:100%;
-                        height:100%;
-                        text-align:center
-                    }
-                    .el-color-picker__icon,.el-input,.el-textarea {
-                        display:inline-block;
-                        width:100%
-                    }
-                    .el-color-picker__color.is-alpha {
-                        background-image:url(data:image/png;
-                        base64,iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAIAAADZF8uwAAAAGUlEQVQYV2M4gwH+YwCGIasIUwhT25BVBADtzYNYrHvv4gAAAABJRU5ErkJggg==)
-                    }
-                    .el-color-picker__color-inner {
-                        position:absolute;
-                        left:0;
-                        top:0;
-                        right:0;
-                        bottom:0
-                    }
-                    .el-color-picker__empty {
-                        font-size:12px;
-                        color:#999;
-                        position:absolute;
-                        top:50%;
-                        left:50%;
-                        -webkit-transform:translate3d(-50%,-50%,0);
-                        transform:translate3d(-50%,-50%,0)
-                    }
-                    .el-color-picker__icon {
-                        position:absolute;
-                        top:50%;
-                        left:50%;
-                        -webkit-transform:translate3d(-50%,-50%,0);
-                        transform:translate3d(-50%,-50%,0);
-                        color:#fff;
-                        text-align:center;
-                        font-size:12px
-                    }
-                    .el-input__prefix,.el-input__suffix {
-                        position:absolute;
-                        top:0;
-                        text-align:center
-                    }
-                    .el-color-picker__panel {
-                        position:absolute;
-                        z-index:10;
-                        padding:6px;
-                        -webkit-box-sizing:content-box;
-                        box-sizing:content-box;
-                        background-color:#fff;
-                        border:1px solid #ebeef5;
-                        border-radius:4px;
-                        box-shadow:0 2px 12px 0 rgba(0,0,0,.1)
-                    }
-                    .el-input__inner,.el-textarea__inner,.el-transfer-panel {
-                        -webkit-box-sizing:border-box
-                    }
-                    .el-textarea {
-                        position:relative;
-                        vertical-align:bottom;
-                        font-size:14px
-                    }
-                    .el-textarea__inner {
-                        display:block;
-                        resize:vertical;
-                        padding:5px 15px;
-                        line-height:1.5;
-                        box-sizing:border-box;
-                        width:100%;
-                        font-size:inherit;
-                        color:#606266;
-                        background-color:#fff;
-                        background-image:none;
-                        border:1px solid #dcdfe6;
-                        border-radius:4px;
-                        -webkit-transition:border-color .2s cubic-bezier(.645,.045,.355,1);
-                        transition:border-color .2s cubic-bezier(.645,.045,.355,1)
-                    }
-                    .el-textarea__inner::-webkit-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-textarea__inner:-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-textarea__inner::-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-textarea__inner::placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-textarea__inner:hover {
-                        border-color:#c0c4cc
-                    }
-                    .el-textarea__inner:focus {
-                        outline:0;
-                        border-color:#409eff
-                    }
-                    .el-textarea .el-input__count {
-                        color:#909399;
-                        background:#fff;
-                        position:absolute;
-                        font-size:12px;
-                        bottom:5px;
-                        right:10px
-                    }
-                    .el-textarea.is-disabled .el-textarea__inner {
-                        background-color:#f5f7fa;
-                        border-color:#e4e7ed;
-                        color:#c0c4cc;
-                        cursor:not-allowed
-                    }
-                    .el-textarea.is-disabled .el-textarea__inner::-webkit-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-textarea.is-disabled .el-textarea__inner:-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-textarea.is-disabled .el-textarea__inner::-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-textarea.is-disabled .el-textarea__inner::placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-textarea.is-exceed .el-textarea__inner {
-                        border-color:#f56c6c
-                    }
-                    .el-textarea.is-exceed .el-input__count {
-                        color:#f56c6c
-                    }
-                    .el-input {
-                        position:relative;
-                        font-size:14px
-                    }
-                    .el-input::-webkit-scrollbar {
-                        z-index:11;
-                        width:6px
-                    }
-                    .el-input::-webkit-scrollbar:horizontal {
-                        height:6px
-                    }
-                    .el-input::-webkit-scrollbar-thumb {
-                        border-radius:5px;
-                        width:6px;
-                        background:#b4bccc
-                    }
-                    .el-input::-webkit-scrollbar-corner {
-                        background:#fff
-                    }
-                    .el-input::-webkit-scrollbar-track {
-                        background:#fff
-                    }
-                    .el-input::-webkit-scrollbar-track-piece {
-                        background:#fff;
-                        width:6px
-                    }
-                    .el-input .el-input__clear {
-                        color:#c0c4cc;
-                        font-size:14px;
-                        cursor:pointer;
-                        -webkit-transition:color .2s cubic-bezier(.645,.045,.355,1);
-                        transition:color .2s cubic-bezier(.645,.045,.355,1)
-                    }
-                    .el-input .el-input__clear:hover {
-                        color:#909399
-                    }
-                    .el-input .el-input__count {
-                        height:100%;
-                        display:-webkit-inline-box;
-                        display:-ms-inline-flexbox;
-                        display:inline-flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        color:#909399;
-                        font-size:12px
-                    }
-                    .el-input-group__append .el-button,.el-input-group__append .el-input,.el-input-group__prepend .el-button,.el-input-group__prepend .el-input,.el-input__inner {
-                        font-size:inherit
-                    }
-                    .el-input .el-input__count .el-input__count-inner {
-                        background:#fff;
-                        line-height:initial;
-                        display:inline-block;
-                        padding:0 5px
-                    }
-                    .el-input__inner {
-                        -webkit-appearance:none;
-                        background-color:#fff;
-                        background-image:none;
-                        border-radius:4px;
-                        border:1px solid #dcdfe6;
-                        box-sizing:border-box;
-                        color:#606266;
-                        display:inline-block;
-                        height:40px;
-                        line-height:40px;
-                        outline:0;
-                        padding:0 15px;
-                        -webkit-transition:border-color .2s cubic-bezier(.645,.045,.355,1);
-                        transition:border-color .2s cubic-bezier(.645,.045,.355,1);
-                        width:100%
-                    }
-                    .el-input__inner::-ms-reveal {
-                        display:none
-                    }
-                    .el-input__inner::-webkit-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-input__inner:-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-input__inner::-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-input__inner::placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-input__inner:hover {
-                        border-color:#c0c4cc
-                    }
-                    .el-input.is-active .el-input__inner,.el-input__inner:focus {
-                        border-color:#409eff;
-                        outline:0
-                    }
-                    .el-input__suffix {
-                        height:100%;
-                        right:5px;
-                        transition:all .3s;
-                        pointer-events:none
-                    }
-                    .el-input__suffix-inner {
-                        pointer-events:all
-                    }
-                    .el-input__prefix {
-                        height:100%;
-                        left:5px;
-                        transition:all .3s
-                    }
-                    .el-input__icon {
-                        height:100%;
-                        width:25px;
-                        text-align:center;
-                        -webkit-transition:all .3s;
-                        transition:all .3s;
-                        line-height:40px
-                    }
-                    .el-input__icon:after {
-                        content:'';
-                        height:100%;
-                        width:0;
-                        display:inline-block;
-                        vertical-align:middle
-                    }
-                    .el-input__validateIcon {
-                        pointer-events:none
-                    }
-                    .el-input.is-disabled .el-input__inner {
-                        background-color:#f5f7fa;
-                        border-color:#e4e7ed;
-                        color:#c0c4cc;
-                        cursor:not-allowed
-                    }
-                    .el-input.is-disabled .el-input__inner::-webkit-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-input.is-disabled .el-input__inner:-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-input.is-disabled .el-input__inner::-ms-input-placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-input.is-disabled .el-input__inner::placeholder {
-                        color:#c0c4cc
-                    }
-                    .el-input.is-disabled .el-input__icon {
-                        cursor:not-allowed
-                    }
-                    .el-image-viewer__btn,.el-image__preview,.el-link,.el-transfer-panel__filter .el-icon-circle-close {
-                        cursor:pointer
-                    }
-                    .el-input.is-exceed .el-input__inner {
-                        border-color:#f56c6c
-                    }
-                    .el-input.is-exceed .el-input__suffix .el-input__count {
-                        color:#f56c6c
-                    }
-                    .el-input--suffix .el-input__inner {
-                        padding-right:30px
-                    }
-                    .el-input--prefix .el-input__inner {
-                        padding-left:30px
-                    }
-                    .el-input--medium {
-                        font-size:14px
-                    }
-                    .el-input--medium .el-input__inner {
-                        height:36px;
-                        line-height:36px
-                    }
-                    .el-input--medium .el-input__icon {
-                        line-height:36px
-                    }
-                    .el-input--small {
-                        font-size:13px
-                    }
-                    .el-input--small .el-input__inner {
-                        height:32px;
-                        line-height:32px
-                    }
-                    .el-input--small .el-input__icon {
-                        line-height:32px
-                    }
-                    .el-input--mini {
-                        font-size:12px
-                    }
-                    .el-input--mini .el-input__inner {
-                        height:28px;
-                        line-height:28px
-                    }
-                    .el-input--mini .el-input__icon {
-                        line-height:28px
-                    }
-                    .el-input-group {
-                        line-height:normal;
-                        display:inline-table;
-                        width:100%;
-                        border-collapse:separate;
-                        border-spacing:0
-                    }
-                    .el-input-group>.el-input__inner {
-                        vertical-align:middle;
-                        display:table-cell
-                    }
-                    .el-input-group__append,.el-input-group__prepend {
-                        background-color:#f5f7fa;
-                        color:#909399;
-                        vertical-align:middle;
-                        display:table-cell;
-                        position:relative;
-                        border:1px solid #dcdfe6;
-                        border-radius:4px;
-                        padding:0 20px;
-                        width:1px;
-                        white-space:nowrap
-                    }
-                    .el-input-group--append .el-input__inner,.el-input-group__prepend {
-                        border-top-right-radius:0;
-                        border-bottom-right-radius:0
-                    }
-                    .el-input-group__append:focus,.el-input-group__prepend:focus {
-                        outline:0
-                    }
-                    .el-input-group__append .el-button,.el-input-group__append .el-select,.el-input-group__prepend .el-button,.el-input-group__prepend .el-select {
-                        display:inline-block;
-                        margin:-10px -20px
-                    }
-                    .el-input-group__append button.el-button,.el-input-group__append div.el-select .el-input__inner,.el-input-group__append div.el-select:hover .el-input__inner,.el-input-group__prepend button.el-button,.el-input-group__prepend div.el-select .el-input__inner,.el-input-group__prepend div.el-select:hover .el-input__inner {
-                        border-color:transparent;
-                        background-color:transparent;
-                        color:inherit;
-                        border-top:0;
-                        border-bottom:0
-                    }
-                    .el-input-group__prepend {
-                        border-right:0
-                    }
-                    .el-input-group__append {
-                        border-left:0;
-                        border-top-left-radius:0;
-                        border-bottom-left-radius:0
-                    }
-                    .el-input-group--append .el-select .el-input.is-focus .el-input__inner,.el-input-group--prepend .el-select .el-input.is-focus .el-input__inner {
-                        border-color:transparent
-                    }
-                    .el-input-group--prepend .el-input__inner {
-                        border-top-left-radius:0;
-                        border-bottom-left-radius:0
-                    }
-                    .el-input__inner::-ms-clear {
-                        display:none;
-                        width:0;
-                        height:0
-                    }
-                    .el-transfer {
-                        font-size:14px
-                    }
-                    .el-transfer__buttons {
-                        display:inline-block;
-                        vertical-align:middle;
-                        padding:0 30px
-                    }
-                    .el-transfer__button {
-                        display:block;
-                        margin:0 auto;
-                        padding:10px;
-                        border-radius:50%;
-                        color:#fff;
-                        background-color:#409eff;
-                        font-size:0
-                    }
-                    .el-button-group>.el-button+.el-button,.el-transfer-panel__item+.el-transfer-panel__item,.el-transfer__button [class*=el-icon-]+span {
-                        margin-left:0
-                    }
                     .el-divider__text,.el-image__error,.el-link,.el-timeline,.el-transfer__button i,.el-transfer__button span {
                         font-size:14px
-                    }
-                    .el-transfer__button.is-with-texts {
-                        border-radius:4px
-                    }
-                    .el-transfer__button.is-disabled,.el-transfer__button.is-disabled:hover {
-                        border:1px solid #dcdfe6;
-                        background-color:#f5f7fa;
-                        color:#c0c4cc
-                    }
-                    .el-transfer__button:first-child {
-                        margin-bottom:10px
-                    }
-                    .el-transfer__button:nth-child(2) {
-                        margin:0
-                    }
-                    .el-transfer-panel {
-                        border:1px solid #ebeef5;
-                        border-radius:4px;
-                        overflow:hidden;
-                        background:#fff;
-                        display:inline-block;
-                        vertical-align:middle;
-                        width:200px;
-                        max-height:100%;
-                        box-sizing:border-box;
-                        position:relative
-                    }
-                    .el-transfer-panel__body {
-                        height:246px
-                    }
-                    .el-transfer-panel__body.is-with-footer {
-                        padding-bottom:40px
-                    }
-                    .el-transfer-panel__list {
-                        margin:0;
-                        padding:6px 0;
-                        list-style:none;
-                        height:246px;
-                        overflow:auto;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-transfer-panel__list.is-filterable {
-                        height:194px;
-                        padding-top:0
-                    }
-                    .el-transfer-panel__item {
-                        height:30px;
-                        line-height:30px;
-                        padding-left:15px;
-                        display:block!important
-                    }
-                    .el-transfer-panel__item.el-checkbox {
-                        color:#606266
-                    }
-                    .el-transfer-panel__item:hover {
-                        color:#409eff
-                    }
-                    .el-transfer-panel__item.el-checkbox .el-checkbox__label {
-                        width:100%;
-                        overflow:hidden;
-                        text-overflow:ellipsis;
-                        white-space:nowrap;
-                        display:block;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        padding-left:24px;
-                        line-height:30px
-                    }
-                    .el-transfer-panel__item .el-checkbox__input {
-                        position:absolute;
-                        top:8px
-                    }
-                    .el-transfer-panel__filter {
-                        text-align:center;
-                        margin:15px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        display:block;
-                        width:auto
-                    }
-                    .el-transfer-panel__filter .el-input__inner {
-                        height:32px;
-                        width:100%;
-                        font-size:12px;
-                        display:inline-block;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        border-radius:16px;
-                        padding-right:10px;
-                        padding-left:30px
-                    }
-                    .el-transfer-panel__filter .el-input__icon {
-                        margin-left:5px
-                    }
-                    .el-transfer-panel .el-transfer-panel__header {
-                        height:40px;
-                        line-height:40px;
-                        background:#f5f7fa;
-                        margin:0;
-                        padding-left:15px;
-                        border-bottom:1px solid #ebeef5;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        color:#000
-                    }
-                    .el-container,.el-header {
-                        -webkit-box-sizing:border-box
-                    }
-                    .el-transfer-panel .el-transfer-panel__header .el-checkbox {
-                        display:block;
-                        line-height:40px
-                    }
-                    .el-transfer-panel .el-transfer-panel__header .el-checkbox .el-checkbox__label {
-                        font-size:16px;
-                        color:#303133;
-                        font-weight:400
-                    }
-                    .el-transfer-panel .el-transfer-panel__header .el-checkbox .el-checkbox__label span {
-                        position:absolute;
-                        right:15px;
-                        color:#909399;
-                        font-size:12px;
-                        font-weight:400
-                    }
-                    .el-transfer-panel .el-transfer-panel__footer {
-                        height:40px;
-                        background:#fff;
-                        margin:0;
-                        padding:0;
-                        border-top:1px solid #ebeef5;
-                        position:absolute;
-                        bottom:0;
-                        left:0;
-                        width:100%;
-                        z-index:1
-                    }
-                    .el-transfer-panel .el-transfer-panel__footer::after {
-                        display:inline-block;
-                        height:100%;
-                        vertical-align:middle
-                    }
-                    .el-container,.el-timeline-item__node {
-                        display:-webkit-box;
-                        display:-ms-flexbox
-                    }
-                    .el-transfer-panel .el-transfer-panel__footer .el-checkbox {
-                        padding-left:20px;
-                        color:#606266
-                    }
-                    .el-transfer-panel .el-transfer-panel__empty {
-                        margin:0;
-                        height:30px;
-                        line-height:30px;
-                        padding:6px 15px 0;
-                        color:#909399;
-                        text-align:center
-                    }
-                    .el-transfer-panel .el-checkbox__label {
-                        padding-left:8px
-                    }
-                    .el-transfer-panel .el-checkbox__inner {
-                        height:14px;
-                        width:14px;
-                        border-radius:3px
-                    }
-                    .el-transfer-panel .el-checkbox__inner::after {
-                        height:6px;
-                        width:3px;
-                        left:4px
-                    }
-                    .el-container {
-                        display:flex;
-                        -webkit-box-orient:horizontal;
-                        -webkit-box-direction:normal;
-                        -ms-flex-direction:row;
-                        flex-direction:row;
-                        -webkit-box-flex:1;
-                        -ms-flex:1;
-                        flex:1;
-                        -ms-flex-preferred-size:auto;
-                        flex-basis:auto;
-                        box-sizing:border-box;
-                        min-width:0
-                    }
-                    .el-container.is-vertical,.el-drawer,.el-empty,.el-result {
-                        -webkit-box-orient:vertical;
-                        -webkit-box-direction:normal
-                    }
-                    .el-container.is-vertical {
-                        -ms-flex-direction:column;
-                        flex-direction:column
-                    }
-                    .el-header {
-                        padding:0 20px;
-                        box-sizing:border-box;
-                        -ms-flex-negative:0;
-                        flex-shrink:0
-                    }
-                    .el-aside {
-                        overflow:auto;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        -ms-flex-negative:0;
-                        flex-shrink:0
-                    }
-                    .el-main {
-                        display:block;
-                        -webkit-box-flex:1;
-                        -ms-flex:1;
-                        flex:1;
-                        -ms-flex-preferred-size:auto;
-                        flex-basis:auto;
-                        overflow:auto;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box
-                    }
-                    .el-footer {
-                        padding:0 20px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        -ms-flex-negative:0;
-                        flex-shrink:0
-                    }
-                    .el-timeline {
-                        margin:0;
-                        list-style:none
-                    }
-                    .el-timeline .el-timeline-item:last-child .el-timeline-item__tail {
-                        display:none
-                    }
-                    .el-timeline-item {
-                        position:relative;
-                        padding-bottom:20px
-                    }
-                    .el-timeline-item__wrapper {
-                        position:relative;
-                        padding-left:28px;
-                        top:-3px
-                    }
-                    .el-timeline-item__tail {
-                        position:absolute;
-                        left:4px;
-                        height:100%;
-                        border-left:2px solid #e4e7ed
-                    }
-                    .el-timeline-item__icon {
-                        color:#fff;
-                        font-size:13px
-                    }
-                    .el-timeline-item__node {
-                        position:absolute;
-                        background-color:#e4e7ed;
-                        border-radius:50%;
-                        display:flex;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center
                     }
                     .el-image__error,.el-timeline-item__dot {
                         display:-webkit-box;
                         display:-ms-flexbox
                     }
-                    .el-timeline-item__node--normal {
-                        left:-1px;
-                        width:12px;
-                        height:12px
-                    }
-                    .el-timeline-item__node--large {
-                        left:-2px;
-                        width:14px;
-                        height:14px
-                    }
-                    .el-timeline-item__node--primary {
-                        background-color:#409eff
-                    }
-                    .el-timeline-item__node--success {
-                        background-color:#67c23a
-                    }
-                    .el-timeline-item__node--warning {
-                        background-color:#e6a23c
-                    }
-                    .el-timeline-item__node--danger {
-                        background-color:#f56c6c
-                    }
-                    .el-timeline-item__node--info {
-                        background-color:#909399
-                    }
-                    .el-timeline-item__dot {
-                        position:absolute;
-                        display:flex;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center
-                    }
-                    .el-timeline-item__content {
-                        color:#303133
-                    }
-                    .el-timeline-item__timestamp {
-                        color:#909399;
-                        line-height:1;
-                        font-size:13px
-                    }
-                    .el-timeline-item__timestamp.is-top {
-                        margin-bottom:8px;
-                        padding-top:4px
-                    }
-                    .el-timeline-item__timestamp.is-bottom {
-                        margin-top:8px
-                    }
-                    .el-link {
-                        display:-webkit-inline-box;
-                        display:-ms-inline-flexbox;
-                        display:inline-flex;
-                        -webkit-box-orient:horizontal;
-                        -webkit-box-direction:normal;
-                        -ms-flex-direction:row;
-                        flex-direction:row;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center;
-                        vertical-align:middle;
-                        position:relative;
-                        text-decoration:none;
-                        outline:0;
-                        padding:0;
-                        font-weight:500
-                    }
-                    .el-link.is-underline:hover:after {
-                        position:absolute;
-                        left:0;
-                        right:0;
-                        height:0;
-                        bottom:0;
-                        border-bottom:1px solid #409eff
-                    }
-                    .el-link.el-link--default:after,.el-link.el-link--primary.is-underline:hover:after,.el-link.el-link--primary:after {
-                        border-color:#409eff
-                    }
-                    .el-link.is-disabled {
-                        cursor:not-allowed
-                    }
-                    .el-link [class*=el-icon-]+span {
-                        margin-left:5px
-                    }
-                    .el-link.el-link--default {
-                        color:#606266
-                    }
-                    .el-link.el-link--default:hover {
-                        color:#409eff
-                    }
-                    .el-link.el-link--default.is-disabled {
-                        color:#c0c4cc
-                    }
-                    .el-link.el-link--primary {
-                        color:#409eff
-                    }
-                    .el-link.el-link--primary:hover {
-                        color:#66b1ff
-                    }
-                    .el-link.el-link--primary.is-disabled {
-                        color:#a0cfff
-                    }
-                    .el-link.el-link--danger.is-underline:hover:after,.el-link.el-link--danger:after {
-                        border-color:#f56c6c
-                    }
-                    .el-link.el-link--danger {
-                        color:#f56c6c
-                    }
-                    .el-link.el-link--danger:hover {
-                        color:#f78989
-                    }
-                    .el-link.el-link--danger.is-disabled {
-                        color:#fab6b6
-                    }
-                    .el-link.el-link--success.is-underline:hover:after,.el-link.el-link--success:after {
-                        border-color:#67c23a
-                    }
-                    .el-link.el-link--success {
-                        color:#67c23a
-                    }
-                    .el-link.el-link--success:hover {
-                        color:#85ce61
-                    }
-                    .el-link.el-link--success.is-disabled {
-                        color:#b3e19d
-                    }
-                    .el-link.el-link--warning.is-underline:hover:after,.el-link.el-link--warning:after {
-                        border-color:#e6a23c
-                    }
-                    .el-link.el-link--warning {
-                        color:#e6a23c
-                    }
-                    .el-link.el-link--warning:hover {
-                        color:#ebb563
-                    }
-                    .el-link.el-link--warning.is-disabled {
-                        color:#f3d19e
-                    }
-                    .el-link.el-link--info.is-underline:hover:after,.el-link.el-link--info:after {
-                        border-color:#909399
-                    }
-                    .el-link.el-link--info {
-                        color:#909399
-                    }
-                    .el-link.el-link--info:hover {
-                        color:#a6a9ad
-                    }
-                    .el-link.el-link--info.is-disabled {
-                        color:#c8c9cc
-                    }
-                    .el-divider {
-                        background-color:#dcdfe6;
-                        position:relative
-                    }
-                    .el-divider--horizontal {
-                        display:block;
-                        height:1px;
-                        width:100%;
-                        margin:24px 0
-                    }
-                    .el-divider--vertical {
-                        display:inline-block;
-                        width:1px;
-                        height:1em;
-                        margin:0 8px;
-                        vertical-align:middle;
-                        position:relative
-                    }
-                    .el-divider__text {
-                        position:absolute;
-                        background-color:#fff;
-                        padding:0 20px;
-                        font-weight:500;
-                        color:#303133
-                    }
                     .el-image__error,.el-image__placeholder {
                         background:#f5f7fa
-                    }
-                    .el-divider__text.is-left {
-                        left:20px;
-                        -webkit-transform:translateY(-50%);
-                        transform:translateY(-50%)
-                    }
-                    .el-divider__text.is-center {
-                        left:50%;
-                        -webkit-transform:translateX(-50%) translateY(-50%);
-                        transform:translateX(-50%) translateY(-50%)
-                    }
-                    .el-divider__text.is-right {
-                        right:20px;
-                        -webkit-transform:translateY(-50%);
-                        transform:translateY(-50%)
                     }
                     .el-image__error,.el-image__inner,.el-image__placeholder {
                         width:100%;
@@ -25772,2017 +13894,6 @@ class ButtonFunction:
                         align-items:center;
                         color:#c0c4cc;
                         vertical-align:middle
-                    }
-                    .el-image-viewer__wrapper {
-                        position:fixed;
-                        top:0;
-                        right:0;
-                        bottom:0;
-                        left:0
-                    }
-                    .el-image-viewer__btn {
-                        position:absolute;
-                        z-index:1;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center;
-                        border-radius:50%;
-                        opacity:.8;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        -webkit-user-select:none;
-                        user-select:none
-                    }
-                    .el-button,.el-checkbox,.el-checkbox-button__inner,.el-empty__image img,.el-radio {
-                        -webkit-user-select:none;
-                        -moz-user-select:none;
-                        -ms-user-select:none
-                    }
-                    .el-image-viewer__close {
-                        top:40px;
-                        right:40px;
-                        width:40px;
-                        height:40px;
-                        font-size:24px;
-                        color:#fff;
-                        background-color:#606266
-                    }
-                    .el-image-viewer__canvas {
-                        width:100%;
-                        height:100%;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center
-                    }
-                    .el-image-viewer__actions {
-                        left:50%;
-                        bottom:30px;
-                        -webkit-transform:translateX(-50%);
-                        transform:translateX(-50%);
-                        width:282px;
-                        height:44px;
-                        padding:0 23px;
-                        background-color:#606266;
-                        border-color:#fff;
-                        border-radius:22px
-                    }
-                    .el-image-viewer__actions__inner {
-                        width:100%;
-                        height:100%;
-                        text-align:justify;
-                        cursor:default;
-                        font-size:23px;
-                        color:#fff;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        -ms-flex-pack:distribute;
-                        justify-content:space-around
-                    }
-                    .el-image-viewer__next,.el-image-viewer__prev {
-                        width:44px;
-                        height:44px;
-                        font-size:24px;
-                        color:#fff;
-                        background-color:#606266;
-                        border-color:#fff;
-                        top:50%
-                    }
-                    .el-image-viewer__prev {
-                        -webkit-transform:translateY(-50%);
-                        transform:translateY(-50%);
-                        left:40px
-                    }
-                    .el-image-viewer__next {
-                        -webkit-transform:translateY(-50%);
-                        transform:translateY(-50%);
-                        right:40px;
-                        text-indent:2px
-                    }
-                    .el-image-viewer__mask {
-                        position:absolute;
-                        width:100%;
-                        height:100%;
-                        top:0;
-                        left:0;
-                        opacity:.5;
-                        background:#000
-                    }
-                    .viewer-fade-enter-active {
-                        -webkit-animation:viewer-fade-in .3s;
-                        animation:viewer-fade-in .3s
-                    }
-                    .viewer-fade-leave-active {
-                        -webkit-animation:viewer-fade-out .3s;
-                        animation:viewer-fade-out .3s
-                    }
-                    @-webkit-keyframes viewer-fade-in {
-                        0% {
-                        -webkit-transform:translate3d(0,-20px,0);
-                        transform:translate3d(0,-20px,0);
-                        opacity:0
-                    }
-                    100% {
-                        -webkit-transform:translate3d(0,0,0);
-                        transform:translate3d(0,0,0);
-                        opacity:1
-                    }
-                    }@keyframes viewer-fade-in {
-                        0% {
-                        -webkit-transform:translate3d(0,-20px,0);
-                        transform:translate3d(0,-20px,0);
-                        opacity:0
-                    }
-                    100% {
-                        -webkit-transform:translate3d(0,0,0);
-                        transform:translate3d(0,0,0);
-                        opacity:1
-                    }
-                    }@-webkit-keyframes viewer-fade-out {
-                        0% {
-                        -webkit-transform:translate3d(0,0,0);
-                        transform:translate3d(0,0,0);
-                        opacity:1
-                    }
-                    100% {
-                        -webkit-transform:translate3d(0,-20px,0);
-                        transform:translate3d(0,-20px,0);
-                        opacity:0
-                    }
-                    }@keyframes viewer-fade-out {
-                        0% {
-                        -webkit-transform:translate3d(0,0,0);
-                        transform:translate3d(0,0,0);
-                        opacity:1
-                    }
-                    100% {
-                        -webkit-transform:translate3d(0,-20px,0);
-                        transform:translate3d(0,-20px,0);
-                        opacity:0
-                    }
-                    }.el-button {
-                        display:inline-block;
-                        line-height:1;
-                        white-space:nowrap;
-                        cursor:pointer;
-                        background:#fff;
-                        border:1px solid #dcdfe6;
-                        color:#606266;
-                        -webkit-appearance:none;
-                        text-align:center;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        outline:0;
-                        margin:0;
-                        -webkit-transition:.1s;
-                        transition:.1s;
-                        font-weight:500;
-                        padding:12px 20px;
-                        font-size:14px;
-                        border-radius:4px
-                    }
-                    .el-button+.el-button,.el-checkbox.is-bordered+.el-checkbox.is-bordered {
-                        margin-left:10px
-                    }
-                    .el-button:focus,.el-button:hover {
-                        color:#409eff;
-                        border-color:#c6e2ff;
-                        background-color:#ecf5ff
-                    }
-                    .el-button:active {
-                        color:#3a8ee6;
-                        border-color:#3a8ee6;
-                        outline:0
-                    }
-                    .el-button::-moz-focus-inner {
-                        border:0
-                    }
-                    .el-button [class*=el-icon-]+span {
-                        margin-left:5px
-                    }
-                    .el-button.is-plain:focus,.el-button.is-plain:hover {
-                        background:#fff;
-                        border-color:#409eff;
-                        color:#409eff
-                    }
-                    .el-button.is-active,.el-button.is-plain:active {
-                        color:#3a8ee6;
-                        border-color:#3a8ee6
-                    }
-                    .el-button.is-plain:active {
-                        background:#fff;
-                        outline:0
-                    }
-                    .el-button.is-disabled,.el-button.is-disabled:focus,.el-button.is-disabled:hover {
-                        color:#c0c4cc;
-                        cursor:not-allowed;
-                        background-image:none;
-                        background-color:#fff;
-                        border-color:#ebeef5
-                    }
-                    .el-button.is-disabled.el-button--text {
-                        background-color:transparent
-                    }
-                    .el-button.is-disabled.is-plain,.el-button.is-disabled.is-plain:focus,.el-button.is-disabled.is-plain:hover {
-                        background-color:#fff;
-                        border-color:#ebeef5;
-                        color:#c0c4cc
-                    }
-                    .el-button.is-loading {
-                        position:relative;
-                        pointer-events:none
-                    }
-                    .el-button.is-loading:before {
-                        pointer-events:none;
-                        content:'';
-                        position:absolute;
-                        left:-1px;
-                        top:-1px;
-                        right:-1px;
-                        bottom:-1px;
-                        border-radius:inherit;
-                        background-color:rgba(255,255,255,.35)
-                    }
-                    .el-button.is-round {
-                        border-radius:20px;
-                        padding:12px 23px
-                    }
-                    .el-button.is-circle {
-                        border-radius:50%;
-                        padding:12px
-                    }
-                    .el-button--primary {
-                        color:#fff;
-                        background-color:#409eff;
-                        border-color:#409eff
-                    }
-                    .el-button--primary:focus,.el-button--primary:hover {
-                        background:#66b1ff;
-                        border-color:#66b1ff;
-                        color:#fff
-                    }
-                    .el-button--primary.is-active,.el-button--primary:active {
-                        background:#3a8ee6;
-                        border-color:#3a8ee6;
-                        color:#fff
-                    }
-                    .el-button--primary:active {
-                        outline:0
-                    }
-                    .el-button--primary.is-disabled,.el-button--primary.is-disabled:active,.el-button--primary.is-disabled:focus,.el-button--primary.is-disabled:hover {
-                        color:#fff;
-                        background-color:#a0cfff;
-                        border-color:#a0cfff
-                    }
-                    .el-button--primary.is-plain {
-                        color:#409eff;
-                        background:#ecf5ff;
-                        border-color:#b3d8ff
-                    }
-                    .el-button--primary.is-plain:focus,.el-button--primary.is-plain:hover {
-                        background:#409eff;
-                        border-color:#409eff;
-                        color:#fff
-                    }
-                    .el-button--primary.is-plain:active {
-                        background:#3a8ee6;
-                        border-color:#3a8ee6;
-                        color:#fff;
-                        outline:0
-                    }
-                    .el-button--primary.is-plain.is-disabled,.el-button--primary.is-plain.is-disabled:active,.el-button--primary.is-plain.is-disabled:focus,.el-button--primary.is-plain.is-disabled:hover {
-                        color:#8cc5ff;
-                        background-color:#ecf5ff;
-                        border-color:#d9ecff
-                    }
-                    .el-button--success {
-                        color:#fff;
-                        background-color:#67c23a;
-                        border-color:#67c23a
-                    }
-                    .el-button--success:focus,.el-button--success:hover {
-                        background:#85ce61;
-                        border-color:#85ce61;
-                        color:#fff
-                    }
-                    .el-button--success.is-active,.el-button--success:active {
-                        background:#5daf34;
-                        border-color:#5daf34;
-                        color:#fff
-                    }
-                    .el-button--success:active {
-                        outline:0
-                    }
-                    .el-button--success.is-disabled,.el-button--success.is-disabled:active,.el-button--success.is-disabled:focus,.el-button--success.is-disabled:hover {
-                        color:#fff;
-                        background-color:#b3e19d;
-                        border-color:#b3e19d
-                    }
-                    .el-button--success.is-plain {
-                        color:#67c23a;
-                        background:#f0f9eb;
-                        border-color:#c2e7b0
-                    }
-                    .el-button--success.is-plain:focus,.el-button--success.is-plain:hover {
-                        background:#67c23a;
-                        border-color:#67c23a;
-                        color:#fff
-                    }
-                    .el-button--success.is-plain:active {
-                        background:#5daf34;
-                        border-color:#5daf34;
-                        color:#fff;
-                        outline:0
-                    }
-                    .el-button--success.is-plain.is-disabled,.el-button--success.is-plain.is-disabled:active,.el-button--success.is-plain.is-disabled:focus,.el-button--success.is-plain.is-disabled:hover {
-                        color:#a4da89;
-                        background-color:#f0f9eb;
-                        border-color:#e1f3d8
-                    }
-                    .el-button--warning {
-                        color:#fff;
-                        background-color:#e6a23c;
-                        border-color:#e6a23c
-                    }
-                    .el-button--warning:focus,.el-button--warning:hover {
-                        background:#ebb563;
-                        border-color:#ebb563;
-                        color:#fff
-                    }
-                    .el-button--warning.is-active,.el-button--warning:active {
-                        background:#cf9236;
-                        border-color:#cf9236;
-                        color:#fff
-                    }
-                    .el-button--warning:active {
-                        outline:0
-                    }
-                    .el-button--warning.is-disabled,.el-button--warning.is-disabled:active,.el-button--warning.is-disabled:focus,.el-button--warning.is-disabled:hover {
-                        color:#fff;
-                        background-color:#f3d19e;
-                        border-color:#f3d19e
-                    }
-                    .el-button--warning.is-plain {
-                        color:#e6a23c;
-                        background:#fdf6ec;
-                        border-color:#f5dab1
-                    }
-                    .el-button--warning.is-plain:focus,.el-button--warning.is-plain:hover {
-                        background:#e6a23c;
-                        border-color:#e6a23c;
-                        color:#fff
-                    }
-                    .el-button--warning.is-plain:active {
-                        background:#cf9236;
-                        border-color:#cf9236;
-                        color:#fff;
-                        outline:0
-                    }
-                    .el-button--warning.is-plain.is-disabled,.el-button--warning.is-plain.is-disabled:active,.el-button--warning.is-plain.is-disabled:focus,.el-button--warning.is-plain.is-disabled:hover {
-                        color:#f0c78a;
-                        background-color:#fdf6ec;
-                        border-color:#faecd8
-                    }
-                    .el-button--danger {
-                        color:#fff;
-                        background-color:#f56c6c;
-                        border-color:#f56c6c
-                    }
-                    .el-button--danger:focus,.el-button--danger:hover {
-                        background:#f78989;
-                        border-color:#f78989;
-                        color:#fff
-                    }
-                    .el-button--danger.is-active,.el-button--danger:active {
-                        background:#dd6161;
-                        border-color:#dd6161;
-                        color:#fff
-                    }
-                    .el-button--danger:active {
-                        outline:0
-                    }
-                    .el-button--danger.is-disabled,.el-button--danger.is-disabled:active,.el-button--danger.is-disabled:focus,.el-button--danger.is-disabled:hover {
-                        color:#fff;
-                        background-color:#fab6b6;
-                        border-color:#fab6b6
-                    }
-                    .el-button--danger.is-plain {
-                        color:#f56c6c;
-                        background:#fef0f0;
-                        border-color:#fbc4c4
-                    }
-                    .el-button--danger.is-plain:focus,.el-button--danger.is-plain:hover {
-                        background:#f56c6c;
-                        border-color:#f56c6c;
-                        color:#fff
-                    }
-                    .el-button--danger.is-plain:active {
-                        background:#dd6161;
-                        border-color:#dd6161;
-                        color:#fff;
-                        outline:0
-                    }
-                    .el-button--danger.is-plain.is-disabled,.el-button--danger.is-plain.is-disabled:active,.el-button--danger.is-plain.is-disabled:focus,.el-button--danger.is-plain.is-disabled:hover {
-                        color:#f9a7a7;
-                        background-color:#fef0f0;
-                        border-color:#fde2e2
-                    }
-                    .el-button--info {
-                        color:#fff;
-                        background-color:#909399;
-                        border-color:#909399
-                    }
-                    .el-button--info:focus,.el-button--info:hover {
-                        background:#a6a9ad;
-                        border-color:#a6a9ad;
-                        color:#fff
-                    }
-                    .el-button--info.is-active,.el-button--info:active {
-                        background:#82848a;
-                        border-color:#82848a;
-                        color:#fff
-                    }
-                    .el-button--info:active {
-                        outline:0
-                    }
-                    .el-button--info.is-disabled,.el-button--info.is-disabled:active,.el-button--info.is-disabled:focus,.el-button--info.is-disabled:hover {
-                        color:#fff;
-                        background-color:#c8c9cc;
-                        border-color:#c8c9cc
-                    }
-                    .el-button--info.is-plain {
-                        color:#909399;
-                        background:#f4f4f5;
-                        border-color:#d3d4d6
-                    }
-                    .el-button--info.is-plain:focus,.el-button--info.is-plain:hover {
-                        background:#909399;
-                        border-color:#909399;
-                        color:#fff
-                    }
-                    .el-button--info.is-plain:active {
-                        background:#82848a;
-                        border-color:#82848a;
-                        color:#fff;
-                        outline:0
-                    }
-                    .el-button--info.is-plain.is-disabled,.el-button--info.is-plain.is-disabled:active,.el-button--info.is-plain.is-disabled:focus,.el-button--info.is-plain.is-disabled:hover {
-                        color:#bcbec2;
-                        background-color:#f4f4f5;
-                        border-color:#e9e9eb
-                    }
-                    .el-button--medium {
-                        padding:10px 20px;
-                        font-size:14px;
-                        border-radius:4px
-                    }
-                    .el-button--medium.is-round {
-                        padding:10px 20px
-                    }
-                    .el-button--medium.is-circle {
-                        padding:10px
-                    }
-                    .el-button--small {
-                        padding:9px 15px;
-                        font-size:12px;
-                        border-radius:3px
-                    }
-                    .el-button--small.is-round {
-                        padding:9px 15px
-                    }
-                    .el-button--small.is-circle {
-                        padding:9px
-                    }
-                    .el-button--mini,.el-button--mini.is-round {
-                        padding:7px 15px
-                    }
-                    .el-button--mini {
-                        font-size:12px;
-                        border-radius:3px
-                    }
-                    .el-button--mini.is-circle {
-                        padding:7px
-                    }
-                    .el-button--text {
-                        border-color:transparent;
-                        color:#409eff;
-                        background:0 0;
-                        padding-left:0;
-                        padding-right:0
-                    }
-                    .el-button--text:focus,.el-button--text:hover {
-                        color:#66b1ff;
-                        border-color:transparent;
-                        background-color:transparent
-                    }
-                    .el-button--text:active {
-                        color:#3a8ee6;
-                        border-color:transparent;
-                        background-color:transparent
-                    }
-                    .el-button--text.is-disabled,.el-button--text.is-disabled:focus,.el-button--text.is-disabled:hover {
-                        border-color:transparent
-                    }
-                    .el-button-group .el-button--danger:last-child,.el-button-group .el-button--danger:not(:first-child):not(:last-child),.el-button-group .el-button--info:last-child,.el-button-group .el-button--info:not(:first-child):not(:last-child),.el-button-group .el-button--primary:last-child,.el-button-group .el-button--primary:not(:first-child):not(:last-child),.el-button-group .el-button--success:last-child,.el-button-group .el-button--success:not(:first-child):not(:last-child),.el-button-group .el-button--warning:last-child,.el-button-group .el-button--warning:not(:first-child):not(:last-child),.el-button-group>.el-dropdown>.el-button {
-                        border-left-color:rgba(255,255,255,.5)
-                    }
-                    .el-button-group .el-button--danger:first-child,.el-button-group .el-button--danger:not(:first-child):not(:last-child),.el-button-group .el-button--info:first-child,.el-button-group .el-button--info:not(:first-child):not(:last-child),.el-button-group .el-button--primary:first-child,.el-button-group .el-button--primary:not(:first-child):not(:last-child),.el-button-group .el-button--success:first-child,.el-button-group .el-button--success:not(:first-child):not(:last-child),.el-button-group .el-button--warning:first-child,.el-button-group .el-button--warning:not(:first-child):not(:last-child) {
-                        border-right-color:rgba(255,255,255,.5)
-                    }
-                    .el-button-group {
-                        display:inline-block;
-                        vertical-align:middle
-                    }
-                    .el-button-group::after,.el-button-group::before {
-                        display:table
-                    }
-                    .el-button-group::after {
-                        clear:both
-                    }
-                    .el-button-group>.el-button {
-                        float:left;
-                        position:relative
-                    }
-                    .el-button-group>.el-button.is-disabled {
-                        z-index:1
-                    }
-                    .el-button-group>.el-button:first-child {
-                        border-top-right-radius:0;
-                        border-bottom-right-radius:0
-                    }
-                    .el-button-group>.el-button:last-child {
-                        border-top-left-radius:0;
-                        border-bottom-left-radius:0
-                    }
-                    .el-button-group>.el-button:first-child:last-child {
-                        border-radius:4px
-                    }
-                    .el-button-group>.el-button:first-child:last-child.is-round {
-                        border-radius:20px
-                    }
-                    .el-button-group>.el-button:first-child:last-child.is-circle {
-                        border-radius:50%
-                    }
-                    .el-button-group>.el-button:not(:first-child):not(:last-child) {
-                        border-radius:0
-                    }
-                    .el-button-group>.el-button.is-active,.el-button-group>.el-button:not(.is-disabled):active,.el-button-group>.el-button:not(.is-disabled):focus,.el-button-group>.el-button:not(.is-disabled):hover {
-                        z-index:1
-                    }
-                    .el-button-group>.el-dropdown>.el-button {
-                        border-top-left-radius:0;
-                        border-bottom-left-radius:0
-                    }
-                    .el-calendar {
-                        background-color:#fff
-                    }
-                    .el-calendar__header {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-pack:justify;
-                        -ms-flex-pack:justify;
-                        justify-content:space-between;
-                        padding:12px 20px;
-                        border-bottom:1px solid #ebeef5
-                    }
-                    .el-backtop,.el-page-header {
-                        display:-webkit-box;
-                        display:-ms-flexbox
-                    }
-                    .el-calendar__title {
-                        color:#000;
-                        -ms-flex-item-align:center;
-                        align-self:center
-                    }
-                    .el-calendar__body {
-                        padding:12px 20px 35px
-                    }
-                    .el-calendar-table {
-                        table-layout:fixed;
-                        width:100%
-                    }
-                    .el-calendar-table thead th {
-                        padding:12px 0;
-                        color:#606266;
-                        font-weight:400
-                    }
-                    .el-calendar-table:not(.is-range) td.next,.el-calendar-table:not(.is-range) td.prev {
-                        color:#c0c4cc
-                    }
-                    .el-backtop,.el-calendar-table td.is-today {
-                        color:#409eff
-                    }
-                    .el-calendar-table td {
-                        border-bottom:1px solid #ebeef5;
-                        border-right:1px solid #ebeef5;
-                        vertical-align:top;
-                        -webkit-transition:background-color .2s ease;
-                        transition:background-color .2s ease
-                    }
-                    .el-calendar-table td.is-selected {
-                        background-color:#f2f8fe
-                    }
-                    .el-calendar-table tr:first-child td {
-                        border-top:1px solid #ebeef5
-                    }
-                    .el-calendar-table tr td:first-child {
-                        border-left:1px solid #ebeef5
-                    }
-                    .el-calendar-table tr.el-calendar-table__row--hide-border td {
-                        border-top:none
-                    }
-                    .el-calendar-table .el-calendar-day {
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        padding:8px;
-                        height:85px
-                    }
-                    .el-calendar-table .el-calendar-day:hover {
-                        cursor:pointer;
-                        background-color:#f2f8fe
-                    }
-                    .el-backtop {
-                        position:fixed;
-                        background-color:#fff;
-                        width:40px;
-                        height:40px;
-                        border-radius:50%;
-                        display:flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center;
-                        font-size:20px;
-                        -webkit-box-shadow:0 0 6px rgba(0,0,0,.12);
-                        box-shadow:0 0 6px rgba(0,0,0,.12);
-                        cursor:pointer;
-                        z-index:5
-                    }
-                    .el-backtop:hover {
-                        background-color:#f2f6fc
-                    }
-                    .el-page-header {
-                        display:flex;
-                        line-height:24px
-                    }
-                    .el-page-header__left {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        cursor:pointer;
-                        margin-right:40px;
-                        position:relative
-                    }
-                    .el-page-header__left::after {
-                        position:absolute;
-                        width:1px;
-                        height:16px;
-                        right:-20px;
-                        top:50%;
-                        -webkit-transform:translateY(-50%);
-                        transform:translateY(-50%);
-                        background-color:#dcdfe6
-                    }
-                    .el-checkbox,.el-checkbox__input {
-                        display:inline-block;
-                        position:relative;
-                        white-space:nowrap
-                    }
-                    .el-page-header__left .el-icon-back {
-                        font-size:18px;
-                        margin-right:6px;
-                        -ms-flex-item-align:center;
-                        align-self:center
-                    }
-                    .el-page-header__title {
-                        font-size:14px;
-                        font-weight:500
-                    }
-                    .el-page-header__content {
-                        font-size:18px;
-                        color:#303133
-                    }
-                    .el-checkbox {
-                        color:#606266;
-                        font-weight:500;
-                        font-size:14px;
-                        cursor:pointer;
-                        user-select:none;
-                        margin-right:30px
-                    }
-                    .el-checkbox.is-bordered {
-                        padding:9px 20px 9px 10px;
-                        border-radius:4px;
-                        border:1px solid #dcdfe6;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        line-height:normal;
-                        height:40px
-                    }
-                    .el-checkbox.is-bordered.is-checked {
-                        border-color:#409eff
-                    }
-                    .el-checkbox.is-bordered.is-disabled {
-                        border-color:#ebeef5;
-                        cursor:not-allowed
-                    }
-                    .el-checkbox.is-bordered.el-checkbox--medium {
-                        padding:7px 20px 7px 10px;
-                        border-radius:4px;
-                        height:36px
-                    }
-                    .el-checkbox.is-bordered.el-checkbox--medium .el-checkbox__label {
-                        line-height:17px;
-                        font-size:14px
-                    }
-                    .el-checkbox.is-bordered.el-checkbox--medium .el-checkbox__inner {
-                        height:14px;
-                        width:14px
-                    }
-                    .el-checkbox.is-bordered.el-checkbox--small {
-                        padding:5px 15px 5px 10px;
-                        border-radius:3px;
-                        height:32px
-                    }
-                    .el-checkbox.is-bordered.el-checkbox--small .el-checkbox__label {
-                        line-height:15px;
-                        font-size:12px
-                    }
-                    .el-checkbox.is-bordered.el-checkbox--small .el-checkbox__inner {
-                        height:12px;
-                        width:12px
-                    }
-                    .el-checkbox.is-bordered.el-checkbox--small .el-checkbox__inner::after {
-                        height:6px;
-                        width:2px
-                    }
-                    .el-checkbox.is-bordered.el-checkbox--mini {
-                        padding:3px 15px 3px 10px;
-                        border-radius:3px;
-                        height:28px
-                    }
-                    .el-checkbox.is-bordered.el-checkbox--mini .el-checkbox__label {
-                        line-height:12px;
-                        font-size:12px
-                    }
-                    .el-checkbox.is-bordered.el-checkbox--mini .el-checkbox__inner {
-                        height:12px;
-                        width:12px
-                    }
-                    .el-checkbox.is-bordered.el-checkbox--mini .el-checkbox__inner::after {
-                        height:6px;
-                        width:2px
-                    }
-                    .el-checkbox__input {
-                        cursor:pointer;
-                        outline:0;
-                        line-height:1;
-                        vertical-align:middle
-                    }
-                    .el-checkbox__input.is-disabled .el-checkbox__inner {
-                        background-color:#edf2fc;
-                        border-color:#dcdfe6;
-                        cursor:not-allowed
-                    }
-                    .el-checkbox__input.is-disabled .el-checkbox__inner::after {
-                        cursor:not-allowed;
-                        border-color:#c0c4cc
-                    }
-                    .el-checkbox__input.is-disabled .el-checkbox__inner+.el-checkbox__label {
-                        cursor:not-allowed
-                    }
-                    .el-checkbox__input.is-disabled.is-checked .el-checkbox__inner {
-                        background-color:#f2f6fc;
-                        border-color:#dcdfe6
-                    }
-                    .el-checkbox__input.is-disabled.is-checked .el-checkbox__inner::after {
-                        border-color:#c0c4cc
-                    }
-                    .el-checkbox__input.is-disabled.is-indeterminate .el-checkbox__inner {
-                        background-color:#f2f6fc;
-                        border-color:#dcdfe6
-                    }
-                    .el-checkbox__input.is-disabled.is-indeterminate .el-checkbox__inner::before {
-                        background-color:#c0c4cc;
-                        border-color:#c0c4cc
-                    }
-                    .el-checkbox__input.is-checked .el-checkbox__inner,.el-checkbox__input.is-indeterminate .el-checkbox__inner {
-                        background-color:#409eff;
-                        border-color:#409eff
-                    }
-                    .el-checkbox__input.is-disabled+span.el-checkbox__label {
-                        color:#c0c4cc;
-                        cursor:not-allowed
-                    }
-                    .el-checkbox__input.is-checked .el-checkbox__inner::after {
-                        -webkit-transform:rotate(45deg) scaleY(1);
-                        transform:rotate(45deg) scaleY(1)
-                    }
-                    .el-checkbox__input.is-checked+.el-checkbox__label {
-                        color:#409eff
-                    }
-                    .el-checkbox__input.is-focus .el-checkbox__inner {
-                        border-color:#409eff
-                    }
-                    .el-checkbox__input.is-indeterminate .el-checkbox__inner::before {
-                        content:'';
-                        position:absolute;
-                        display:block;
-                        background-color:#fff;
-                        height:2px;
-                        -webkit-transform:scale(.5);
-                        transform:scale(.5);
-                        left:0;
-                        right:0;
-                        top:5px
-                    }
-                    .el-checkbox__input.is-indeterminate .el-checkbox__inner::after {
-                        display:none
-                    }
-                    .el-checkbox__inner {
-                        display:inline-block;
-                        position:relative;
-                        border:1px solid #dcdfe6;
-                        border-radius:2px;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        width:14px;
-                        height:14px;
-                        background-color:#fff;
-                        z-index:1;
-                        -webkit-transition:border-color .25s cubic-bezier(.71,-.46,.29,1.46),background-color .25s cubic-bezier(.71,-.46,.29,1.46);
-                        transition:border-color .25s cubic-bezier(.71,-.46,.29,1.46),background-color .25s cubic-bezier(.71,-.46,.29,1.46)
-                    }
-                    .el-checkbox__inner:hover {
-                        border-color:#409eff
-                    }
-                    .el-checkbox__inner::after {
-                        -webkit-box-sizing:content-box;
-                        box-sizing:content-box;
-                        content:"";
-                        border:1px solid #fff;
-                        border-left:0;
-                        border-top:0;
-                        height:7px;
-                        left:4px;
-                        position:absolute;
-                        top:1px;
-                        -webkit-transform:rotate(45deg) scaleY(0);
-                        transform:rotate(45deg) scaleY(0);
-                        width:3px;
-                        -webkit-transition:-webkit-transform .15s ease-in .05s;
-                        transition:-webkit-transform .15s ease-in .05s;
-                        transition:transform .15s ease-in .05s;
-                        transition:transform .15s ease-in .05s,-webkit-transform .15s ease-in .05s;
-                        -webkit-transform-origin:center;
-                        transform-origin:center
-                    }
-                    .el-checkbox__original {
-                        opacity:0;
-                        outline:0;
-                        position:absolute;
-                        margin:0;
-                        width:0;
-                        height:0;
-                        z-index:-1
-                    }
-                    .el-checkbox-button,.el-checkbox-button__inner {
-                        display:inline-block;
-                        position:relative
-                    }
-                    .el-checkbox__label {
-                        display:inline-block;
-                        padding-left:10px;
-                        line-height:19px;
-                        font-size:14px
-                    }
-                    .el-checkbox:last-of-type {
-                        margin-right:0
-                    }
-                    .el-checkbox-button__inner {
-                        line-height:1;
-                        font-weight:500;
-                        white-space:nowrap;
-                        vertical-align:middle;
-                        cursor:pointer;
-                        background:#fff;
-                        border:1px solid #dcdfe6;
-                        border-left:0;
-                        color:#606266;
-                        -webkit-appearance:none;
-                        text-align:center;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        outline:0;
-                        margin:0;
-                        -webkit-transition:all .3s cubic-bezier(.645,.045,.355,1);
-                        transition:all .3s cubic-bezier(.645,.045,.355,1);
-                        padding:12px 20px;
-                        font-size:14px;
-                        border-radius:0
-                    }
-                    .el-checkbox-button__inner.is-round {
-                        padding:12px 20px
-                    }
-                    .el-checkbox-button__inner:hover {
-                        color:#409eff
-                    }
-                    .el-checkbox-button__inner [class*=el-icon-] {
-                        line-height:.9
-                    }
-                    .el-checkbox-button__inner [class*=el-icon-]+span {
-                        margin-left:5px
-                    }
-                    .el-checkbox-button__original {
-                        opacity:0;
-                        outline:0;
-                        position:absolute;
-                        margin:0;
-                        z-index:-1
-                    }
-                    .el-radio,.el-radio__inner,.el-radio__input {
-                        position:relative;
-                        display:inline-block
-                    }
-                    .el-checkbox-button.is-checked .el-checkbox-button__inner {
-                        color:#fff;
-                        background-color:#409eff;
-                        border-color:#409eff;
-                        -webkit-box-shadow:-1px 0 0 0 #8cc5ff;
-                        box-shadow:-1px 0 0 0 #8cc5ff
-                    }
-                    .el-checkbox-button.is-checked:first-child .el-checkbox-button__inner {
-                        border-left-color:#409eff
-                    }
-                    .el-checkbox-button.is-disabled .el-checkbox-button__inner {
-                        color:#c0c4cc;
-                        cursor:not-allowed;
-                        background-image:none;
-                        background-color:#fff;
-                        border-color:#ebeef5;
-                        -webkit-box-shadow:none;
-                        box-shadow:none
-                    }
-                    .el-checkbox-button.is-disabled:first-child .el-checkbox-button__inner {
-                        border-left-color:#ebeef5
-                    }
-                    .el-checkbox-button:first-child .el-checkbox-button__inner {
-                        border-left:1px solid #dcdfe6;
-                        border-radius:4px 0 0 4px;
-                        -webkit-box-shadow:none!important;
-                        box-shadow:none!important
-                    }
-                    .el-checkbox-button.is-focus .el-checkbox-button__inner {
-                        border-color:#409eff
-                    }
-                    .el-checkbox-button:last-child .el-checkbox-button__inner {
-                        border-radius:0 4px 4px 0
-                    }
-                    .el-checkbox-button--medium .el-checkbox-button__inner {
-                        padding:10px 20px;
-                        font-size:14px;
-                        border-radius:0
-                    }
-                    .el-checkbox-button--medium .el-checkbox-button__inner.is-round {
-                        padding:10px 20px
-                    }
-                    .el-checkbox-button--small .el-checkbox-button__inner {
-                        padding:9px 15px;
-                        font-size:12px;
-                        border-radius:0
-                    }
-                    .el-checkbox-button--small .el-checkbox-button__inner.is-round {
-                        padding:9px 15px
-                    }
-                    .el-checkbox-button--mini .el-checkbox-button__inner {
-                        padding:7px 15px;
-                        font-size:12px;
-                        border-radius:0
-                    }
-                    .el-checkbox-button--mini .el-checkbox-button__inner.is-round {
-                        padding:7px 15px
-                    }
-                    .el-checkbox-group {
-                        font-size:0
-                    }
-                    .el-avatar,.el-cascader-panel,.el-radio,.el-radio--medium.is-bordered .el-radio__label,.el-radio__label {
-                        font-size:14px
-                    }
-                    .el-radio {
-                        color:#606266;
-                        font-weight:500;
-                        line-height:1;
-                        cursor:pointer;
-                        white-space:nowrap;
-                        outline:0;
-                        margin-right:30px
-                    }
-                    .el-cascader-node>.el-radio,.el-radio:last-child {
-                        margin-right:0
-                    }
-                    .el-radio.is-bordered {
-                        padding:12px 20px 0 10px;
-                        border-radius:4px;
-                        border:1px solid #dcdfe6;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        height:40px
-                    }
-                    .el-cascader-menu,.el-cascader-menu__list,.el-radio__inner {
-                        -webkit-box-sizing:border-box
-                    }
-                    .el-radio.is-bordered.is-checked {
-                        border-color:#409eff
-                    }
-                    .el-radio.is-bordered.is-disabled {
-                        cursor:not-allowed;
-                        border-color:#ebeef5
-                    }
-                    .el-radio__input.is-disabled .el-radio__inner,.el-radio__input.is-disabled.is-checked .el-radio__inner {
-                        background-color:#f5f7fa;
-                        border-color:#e4e7ed
-                    }
-                    .el-radio.is-bordered+.el-radio.is-bordered {
-                        margin-left:10px
-                    }
-                    .el-radio--medium.is-bordered {
-                        padding:10px 20px 0 10px;
-                        border-radius:4px;
-                        height:36px
-                    }
-                    .el-radio--mini.is-bordered .el-radio__label,.el-radio--small.is-bordered .el-radio__label {
-                        font-size:12px
-                    }
-                    .el-radio--medium.is-bordered .el-radio__inner {
-                        height:14px;
-                        width:14px
-                    }
-                    .el-radio--small.is-bordered {
-                        padding:8px 15px 0 10px;
-                        border-radius:3px;
-                        height:32px
-                    }
-                    .el-radio--small.is-bordered .el-radio__inner {
-                        height:12px;
-                        width:12px
-                    }
-                    .el-radio--mini.is-bordered {
-                        padding:6px 15px 0 10px;
-                        border-radius:3px;
-                        height:28px
-                    }
-                    .el-radio--mini.is-bordered .el-radio__inner {
-                        height:12px;
-                        width:12px
-                    }
-                    .el-radio__input {
-                        white-space:nowrap;
-                        cursor:pointer;
-                        outline:0;
-                        line-height:1;
-                        vertical-align:middle
-                    }
-                    .el-radio__input.is-disabled .el-radio__inner {
-                        cursor:not-allowed
-                    }
-                    .el-radio__input.is-disabled .el-radio__inner::after {
-                        cursor:not-allowed;
-                        background-color:#f5f7fa
-                    }
-                    .el-radio__input.is-disabled .el-radio__inner+.el-radio__label {
-                        cursor:not-allowed
-                    }
-                    .el-radio__input.is-disabled.is-checked .el-radio__inner::after {
-                        background-color:#c0c4cc
-                    }
-                    .el-radio__input.is-disabled+span.el-radio__label {
-                        color:#c0c4cc;
-                        cursor:not-allowed
-                    }
-                    .el-radio__input.is-checked .el-radio__inner {
-                        border-color:#409eff;
-                        background:#409eff
-                    }
-                    .el-radio__input.is-checked .el-radio__inner::after {
-                        -webkit-transform:translate(-50%,-50%) scale(1);
-                        transform:translate(-50%,-50%) scale(1)
-                    }
-                    .el-radio__input.is-checked+.el-radio__label {
-                        color:#409eff
-                    }
-                    .el-radio__input.is-focus .el-radio__inner {
-                        border-color:#409eff
-                    }
-                    .el-radio__inner {
-                        border:1px solid #dcdfe6;
-                        border-radius:100%;
-                        width:14px;
-                        height:14px;
-                        background-color:#fff;
-                        cursor:pointer;
-                        box-sizing:border-box
-                    }
-                    .el-radio__inner:hover {
-                        border-color:#409eff
-                    }
-                    .el-radio__inner::after {
-                        width:4px;
-                        height:4px;
-                        border-radius:100%;
-                        background-color:#fff;
-                        content:"";
-                        position:absolute;
-                        left:50%;
-                        top:50%;
-                        -webkit-transform:translate(-50%,-50%) scale(0);
-                        transform:translate(-50%,-50%) scale(0);
-                        -webkit-transition:-webkit-transform .15s ease-in;
-                        transition:-webkit-transform .15s ease-in;
-                        transition:transform .15s ease-in;
-                        transition:transform .15s ease-in,-webkit-transform .15s ease-in
-                    }
-                    .el-radio__original {
-                        opacity:0;
-                        outline:0;
-                        position:absolute;
-                        z-index:-1;
-                        top:0;
-                        left:0;
-                        right:0;
-                        bottom:0;
-                        margin:0
-                    }
-                    .el-radio:focus:not(.is-focus):not(:active):not(.is-disabled) .el-radio__inner {
-                        -webkit-box-shadow:0 0 2px 2px #409eff;
-                        box-shadow:0 0 2px 2px #409eff
-                    }
-                    .el-radio__label {
-                        padding-left:10px
-                    }
-                    .el-scrollbar {
-                        overflow:hidden;
-                        position:relative
-                    }
-                    .el-scrollbar:active>.el-scrollbar__bar,.el-scrollbar:focus>.el-scrollbar__bar,.el-scrollbar:hover>.el-scrollbar__bar {
-                        opacity:1;
-                        -webkit-transition:opacity 340ms ease-out;
-                        transition:opacity 340ms ease-out
-                    }
-                    .el-scrollbar__wrap {
-                        overflow:scroll;
-                        height:100%
-                    }
-                    .el-scrollbar__wrap--hidden-default {
-                        scrollbar-width:none
-                    }
-                    .el-scrollbar__wrap--hidden-default::-webkit-scrollbar {
-                        width:0;
-                        height:0
-                    }
-                    .el-scrollbar__thumb {
-                        position:relative;
-                        display:block;
-                        width:0;
-                        height:0;
-                        cursor:pointer;
-                        border-radius:inherit;
-                        background-color:rgba(144,147,153,.3);
-                        -webkit-transition:.3s background-color;
-                        transition:.3s background-color
-                    }
-                    .el-scrollbar__thumb:hover {
-                        background-color:rgba(144,147,153,.5)
-                    }
-                    .el-scrollbar__bar {
-                        position:absolute;
-                        right:2px;
-                        bottom:2px;
-                        z-index:1;
-                        border-radius:4px;
-                        opacity:0;
-                        -webkit-transition:opacity 120ms ease-out;
-                        transition:opacity 120ms ease-out
-                    }
-                    .el-scrollbar__bar.is-vertical {
-                        width:6px;
-                        top:2px
-                    }
-                    .el-scrollbar__bar.is-vertical>div {
-                        width:100%
-                    }
-                    .el-scrollbar__bar.is-horizontal {
-                        height:6px;
-                        left:2px
-                    }
-                    .el-scrollbar__bar.is-horizontal>div {
-                        height:100%
-                    }
-                    .el-cascader-panel {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        border-radius:4px
-                    }
-                    .el-cascader-panel.is-bordered {
-                        border:1px solid #e4e7ed;
-                        border-radius:4px
-                    }
-                    .el-cascader-menu {
-                        min-width:180px;
-                        box-sizing:border-box;
-                        color:#606266;
-                        border-right:solid 1px #e4e7ed
-                    }
-                    .el-cascader-menu:last-child {
-                        border-right:none
-                    }
-                    .el-cascader-menu__wrap {
-                        height:204px
-                    }
-                    .el-cascader-menu__list {
-                        position:relative;
-                        min-height:100%;
-                        margin:0;
-                        padding:6px 0;
-                        list-style:none;
-                        box-sizing:border-box
-                    }
-                    .el-cascader-menu__hover-zone {
-                        position:absolute;
-                        top:0;
-                        left:0;
-                        width:100%;
-                        height:100%;
-                        pointer-events:none
-                    }
-                    .el-cascader-menu__empty-text {
-                        position:absolute;
-                        top:50%;
-                        left:50%;
-                        -webkit-transform:translate(-50%,-50%);
-                        transform:translate(-50%,-50%);
-                        text-align:center;
-                        color:#c0c4cc
-                    }
-                    .el-cascader-node {
-                        position:relative;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        padding:0 30px 0 20px;
-                        height:34px;
-                        line-height:34px;
-                        outline:0
-                    }
-                    .el-cascader-node.is-selectable.in-active-path {
-                        color:#606266
-                    }
-                    .el-cascader-node.in-active-path,.el-cascader-node.is-active,.el-cascader-node.is-selectable.in-checked-path {
-                        color:#409eff;
-                        font-weight:700
-                    }
-                    .el-cascader-node:not(.is-disabled) {
-                        cursor:pointer
-                    }
-                    .el-cascader-node:not(.is-disabled):focus,.el-cascader-node:not(.is-disabled):hover {
-                        background:#f5f7fa
-                    }
-                    .el-cascader-node.is-disabled {
-                        color:#c0c4cc;
-                        cursor:not-allowed
-                    }
-                    .el-cascader-node__prefix {
-                        position:absolute;
-                        left:10px
-                    }
-                    .el-cascader-node__postfix {
-                        position:absolute;
-                        right:10px
-                    }
-                    .el-cascader-node__label {
-                        -webkit-box-flex:1;
-                        -ms-flex:1;
-                        flex:1;
-                        padding:0 10px;
-                        white-space:nowrap;
-                        overflow:hidden;
-                        text-overflow:ellipsis
-                    }
-                    .el-cascader-node>.el-radio .el-radio__label {
-                        padding-left:0
-                    }
-                    .el-avatar {
-                        display:inline-block;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        text-align:center;
-                        overflow:hidden;
-                        color:#fff;
-                        background:#c0c4cc;
-                        width:40px;
-                        height:40px;
-                        line-height:40px
-                    }
-                    .el-drawer,.el-drawer__body>* {
-                        -webkit-box-sizing:border-box
-                    }
-                    .el-avatar>img {
-                        display:block;
-                        height:100%;
-                        vertical-align:middle
-                    }
-                    .el-empty__image img,.el-empty__image svg {
-                        vertical-align:top;
-                        height:100%;
-                        width:100%
-                    }
-                    .el-avatar--circle {
-                        border-radius:50%
-                    }
-                    .el-avatar--square {
-                        border-radius:4px
-                    }
-                    .el-avatar--icon {
-                        font-size:18px
-                    }
-                    .el-avatar--large {
-                        width:40px;
-                        height:40px;
-                        line-height:40px
-                    }
-                    .el-avatar--medium {
-                        width:36px;
-                        height:36px;
-                        line-height:36px
-                    }
-                    .el-avatar--small {
-                        width:28px;
-                        height:28px;
-                        line-height:28px
-                    }
-                    @-webkit-keyframes el-drawer-fade-in {
-                        0% {
-                        opacity:0
-                    }
-                    100% {
-                        opacity:1
-                    }
-                    }@keyframes el-drawer-fade-in {
-                        0% {
-                        opacity:0
-                    }
-                    100% {
-                        opacity:1
-                    }
-                    }@-webkit-keyframes rtl-drawer-in {
-                        0% {
-                        -webkit-transform:translate(100%,0);
-                        transform:translate(100%,0)
-                    }
-                    100% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    }@keyframes rtl-drawer-in {
-                        0% {
-                        -webkit-transform:translate(100%,0);
-                        transform:translate(100%,0)
-                    }
-                    100% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    }@-webkit-keyframes rtl-drawer-out {
-                        0% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    100% {
-                        -webkit-transform:translate(100%,0);
-                        transform:translate(100%,0)
-                    }
-                    }@keyframes rtl-drawer-out {
-                        0% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    100% {
-                        -webkit-transform:translate(100%,0);
-                        transform:translate(100%,0)
-                    }
-                    }@-webkit-keyframes ltr-drawer-in {
-                        0% {
-                        -webkit-transform:translate(-100%,0);
-                        transform:translate(-100%,0)
-                    }
-                    100% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    }@keyframes ltr-drawer-in {
-                        0% {
-                        -webkit-transform:translate(-100%,0);
-                        transform:translate(-100%,0)
-                    }
-                    100% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    }@-webkit-keyframes ltr-drawer-out {
-                        0% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    100% {
-                        -webkit-transform:translate(-100%,0);
-                        transform:translate(-100%,0)
-                    }
-                    }@keyframes ltr-drawer-out {
-                        0% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    100% {
-                        -webkit-transform:translate(-100%,0);
-                        transform:translate(-100%,0)
-                    }
-                    }@-webkit-keyframes ttb-drawer-in {
-                        0% {
-                        -webkit-transform:translate(0,-100%);
-                        transform:translate(0,-100%)
-                    }
-                    100% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    }@keyframes ttb-drawer-in {
-                        0% {
-                        -webkit-transform:translate(0,-100%);
-                        transform:translate(0,-100%)
-                    }
-                    100% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    }@-webkit-keyframes ttb-drawer-out {
-                        0% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    100% {
-                        -webkit-transform:translate(0,-100%);
-                        transform:translate(0,-100%)
-                    }
-                    }@keyframes ttb-drawer-out {
-                        0% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    100% {
-                        -webkit-transform:translate(0,-100%);
-                        transform:translate(0,-100%)
-                    }
-                    }@-webkit-keyframes btt-drawer-in {
-                        0% {
-                        -webkit-transform:translate(0,100%);
-                        transform:translate(0,100%)
-                    }
-                    100% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    }@keyframes btt-drawer-in {
-                        0% {
-                        -webkit-transform:translate(0,100%);
-                        transform:translate(0,100%)
-                    }
-                    100% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    }@-webkit-keyframes btt-drawer-out {
-                        0% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    100% {
-                        -webkit-transform:translate(0,100%);
-                        transform:translate(0,100%)
-                    }
-                    }@keyframes btt-drawer-out {
-                        0% {
-                        -webkit-transform:translate(0,0);
-                        transform:translate(0,0)
-                    }
-                    100% {
-                        -webkit-transform:translate(0,100%);
-                        transform:translate(0,100%)
-                    }
-                    }.el-drawer {
-                        position:absolute;
-                        box-sizing:border-box;
-                        background-color:#fff;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -ms-flex-direction:column;
-                        flex-direction:column;
-                        -webkit-box-shadow:0 8px 10px -5px rgba(0,0,0,.2),0 16px 24px 2px rgba(0,0,0,.14),0 6px 30px 5px rgba(0,0,0,.12);
-                        box-shadow:0 8px 10px -5px rgba(0,0,0,.2),0 16px 24px 2px rgba(0,0,0,.14),0 6px 30px 5px rgba(0,0,0,.12);
-                        overflow:hidden;
-                        outline:0
-                    }
-                    .el-drawer.rtl {
-                        -webkit-animation:rtl-drawer-out .3s;
-                        animation:rtl-drawer-out .3s;
-                        right:0
-                    }
-                    .el-drawer__open .el-drawer.rtl {
-                        -webkit-animation:rtl-drawer-in .3s 1ms;
-                        animation:rtl-drawer-in .3s 1ms
-                    }
-                    .el-drawer.ltr {
-                        -webkit-animation:ltr-drawer-out .3s;
-                        animation:ltr-drawer-out .3s;
-                        left:0
-                    }
-                    .el-drawer__open .el-drawer.ltr {
-                        -webkit-animation:ltr-drawer-in .3s 1ms;
-                        animation:ltr-drawer-in .3s 1ms
-                    }
-                    .el-drawer.ttb {
-                        -webkit-animation:ttb-drawer-out .3s;
-                        animation:ttb-drawer-out .3s;
-                        top:0
-                    }
-                    .el-drawer__open .el-drawer.ttb {
-                        -webkit-animation:ttb-drawer-in .3s 1ms;
-                        animation:ttb-drawer-in .3s 1ms
-                    }
-                    .el-drawer.btt {
-                        -webkit-animation:btt-drawer-out .3s;
-                        animation:btt-drawer-out .3s;
-                        bottom:0
-                    }
-                    .el-drawer__open .el-drawer.btt {
-                        -webkit-animation:btt-drawer-in .3s 1ms;
-                        animation:btt-drawer-in .3s 1ms
-                    }
-                    .el-drawer__wrapper {
-                        position:fixed;
-                        top:0;
-                        right:0;
-                        bottom:0;
-                        left:0;
-                        overflow:hidden;
-                        margin:0
-                    }
-                    .el-drawer__header {
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        color:#72767b;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        margin-bottom:32px;
-                        padding:20px 20px 0
-                    }
-                    .el-drawer__header>:first-child {
-                        -webkit-box-flex:1;
-                        -ms-flex:1;
-                        flex:1
-                    }
-                    .el-drawer__title {
-                        margin:0;
-                        -webkit-box-flex:1;
-                        -ms-flex:1;
-                        flex:1;
-                        line-height:inherit;
-                        font-size:1rem
-                    }
-                    .el-drawer__close-btn {
-                        border:none;
-                        cursor:pointer;
-                        font-size:20px;
-                        color:inherit;
-                        background-color:transparent
-                    }
-                    .el-drawer__body {
-                        -webkit-box-flex:1;
-                        -ms-flex:1;
-                        flex:1;
-                        overflow:auto
-                    }
-                    .el-drawer__body>* {
-                        box-sizing:border-box
-                    }
-                    .el-drawer.ltr,.el-drawer.rtl {
-                        height:100%;
-                        top:0;
-                        bottom:0
-                    }
-                    .el-drawer.btt,.el-drawer.ttb {
-                        width:100%;
-                        left:0;
-                        right:0
-                    }
-                    .el-drawer__container {
-                        position:relative;
-                        left:0;
-                        right:0;
-                        top:0;
-                        bottom:0;
-                        height:100%;
-                        width:100%
-                    }
-                    .el-drawer-fade-enter-active {
-                        -webkit-animation:el-drawer-fade-in .3s;
-                        animation:el-drawer-fade-in .3s
-                    }
-                    .el-drawer-fade-leave-active {
-                        animation:el-drawer-fade-in .3s reverse
-                    }
-                    .el-statistic {
-                        width:100%;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        margin:0;
-                        padding:0;
-                        color:#000;
-                        font-variant:tabular-nums;
-                        list-style:none;
-                        -webkit-font-feature-settings:"tnum";
-                        font-feature-settings:"tnum";
-                        text-align:center
-                    }
-                    .el-statistic .head {
-                        margin-bottom:4px;
-                        color:#606266;
-                        font-size:13px
-                    }
-                    .el-statistic .con {
-                        font-family:Sans-serif;
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        color:#303133
-                    }
-                    .el-statistic .con .number {
-                        font-size:20px;
-                        padding:0 4px
-                    }
-                    .el-statistic .con span {
-                        display:inline-block;
-                        margin:0;
-                        line-height:100%
-                    }
-                    .el-popconfirm__main,.el-skeleton__image {
-                        display:-ms-flexbox;
-                        -webkit-box-align:center;
-                        display:-webkit-box
-                    }
-                    .el-popconfirm__main {
-                        display:flex;
-                        -ms-flex-align:center;
-                        align-items:center
-                    }
-                    .el-popconfirm__icon {
-                        margin-right:5px
-                    }
-                    .el-popconfirm__action {
-                        text-align:right;
-                        margin:0
-                    }
-                    @-webkit-keyframes el-skeleton-loading {
-                        0% {
-                        background-position:100% 50%
-                    }
-                    100% {
-                        background-position:0 50%
-                    }
-                    }@keyframes el-skeleton-loading {
-                        0% {
-                        background-position:100% 50%
-                    }
-                    100% {
-                        background-position:0 50%
-                    }
-                    }.el-skeleton {
-                        width:100%
-                    }
-                    .el-skeleton__first-line,.el-skeleton__paragraph {
-                        height:16px;
-                        margin-top:16px;
-                        background:#f2f2f2
-                    }
-                    .el-skeleton.is-animated .el-skeleton__item {
-                        background:-webkit-gradient(linear,left top,right top,color-stop(25%,#f2f2f2),color-stop(37%,#e6e6e6),color-stop(63%,#f2f2f2));
-                        background:linear-gradient(90deg,#f2f2f2 25%,#e6e6e6 37%,#f2f2f2 63%);
-                        background-size:400% 100%;
-                        -webkit-animation:el-skeleton-loading 1.4s ease infinite;
-                        animation:el-skeleton-loading 1.4s ease infinite
-                    }
-                    .el-skeleton__item {
-                        background:#f2f2f2;
-                        display:inline-block;
-                        height:16px;
-                        border-radius:4px;
-                        width:100%
-                    }
-                    .el-skeleton__circle {
-                        border-radius:50%;
-                        width:36px;
-                        height:36px;
-                        line-height:36px
-                    }
-                    .el-skeleton__circle--lg {
-                        width:40px;
-                        height:40px;
-                        line-height:40px
-                    }
-                    .el-skeleton__circle--md {
-                        width:28px;
-                        height:28px;
-                        line-height:28px
-                    }
-                    .el-skeleton__button {
-                        height:40px;
-                        width:64px;
-                        border-radius:4px
-                    }
-                    .el-skeleton__p {
-                        width:100%
-                    }
-                    .el-skeleton__p.is-last {
-                        width:61%
-                    }
-                    .el-skeleton__p.is-first {
-                        width:33%
-                    }
-                    .el-skeleton__text {
-                        width:100%;
-                        height:13px
-                    }
-                    .el-skeleton__caption {
-                        height:12px
-                    }
-                    .el-skeleton__h1 {
-                        height:20px
-                    }
-                    .el-skeleton__h3 {
-                        height:18px
-                    }
-                    .el-skeleton__h5 {
-                        height:16px
-                    }
-                    .el-skeleton__image {
-                        width:unset;
-                        display:flex;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center;
-                        border-radius:0
-                    }
-                    .el-skeleton__image svg {
-                        fill:#dcdde0;
-                        width:22%;
-                        height:22%
-                    }
-                    .el-empty {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        -ms-flex-direction:column;
-                        flex-direction:column;
-                        text-align:center;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        padding:40px 0
-                    }
-                    .el-empty__image {
-                        width:160px
-                    }
-                    .el-empty__image img {
-                        user-select:none;
-                        -o-object-fit:contain;
-                        object-fit:contain
-                    }
-                    .el-empty__image svg {
-                        fill:#dcdde0
-                    }
-                    .el-empty__description {
-                        margin-top:20px
-                    }
-                    .el-empty__description p {
-                        margin:0;
-                        font-size:14px;
-                        color:#909399
-                    }
-                    .el-empty__bottom,.el-result__title {
-                        margin-top:20px
-                    }
-                    .el-descriptions {
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        font-size:14px;
-                        color:#303133
-                    }
-                    .el-descriptions__header {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-pack:justify;
-                        -ms-flex-pack:justify;
-                        justify-content:space-between;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        margin-bottom:20px
-                    }
-                    .el-descriptions__title {
-                        font-size:16px;
-                        font-weight:700
-                    }
-                    .el-descriptions--mini,.el-descriptions--small {
-                        font-size:12px
-                    }
-                    .el-descriptions__body {
-                        color:#606266;
-                        background-color:#fff
-                    }
-                    .el-descriptions__body .el-descriptions__table {
-                        border-collapse:collapse;
-                        width:100%;
-                        table-layout:fixed
-                    }
-                    .el-descriptions__body .el-descriptions__table .el-descriptions-item__cell {
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        text-align:left;
-                        font-weight:400;
-                        line-height:1.5
-                    }
-                    .el-descriptions__body .el-descriptions__table .el-descriptions-item__cell.is-left {
-                        text-align:left
-                    }
-                    .el-descriptions__body .el-descriptions__table .el-descriptions-item__cell.is-center {
-                        text-align:center
-                    }
-                    .el-descriptions__body .el-descriptions__table .el-descriptions-item__cell.is-right {
-                        text-align:right
-                    }
-                    .el-descriptions .is-bordered {
-                        table-layout:auto
-                    }
-                    .el-descriptions .is-bordered .el-descriptions-item__cell {
-                        border:1px solid #ebeef5;
-                        padding:12px 10px
-                    }
-                    .el-descriptions:not(.is-bordered) .el-descriptions-item__cell {
-                        padding-bottom:12px
-                    }
-                    .el-descriptions--medium.is-bordered .el-descriptions-item__cell {
-                        padding:10px
-                    }
-                    .el-descriptions--medium:not(.is-bordered) .el-descriptions-item__cell {
-                        padding-bottom:10px
-                    }
-                    .el-descriptions--small.is-bordered .el-descriptions-item__cell {
-                        padding:8px 10px
-                    }
-                    .el-descriptions--small:not(.is-bordered) .el-descriptions-item__cell {
-                        padding-bottom:8px
-                    }
-                    .el-descriptions--mini.is-bordered .el-descriptions-item__cell {
-                        padding:6px 10px
-                    }
-                    .el-descriptions--mini:not(.is-bordered) .el-descriptions-item__cell {
-                        padding-bottom:6px
-                    }
-                    .el-descriptions-item {
-                        vertical-align:top
-                    }
-                    .el-descriptions-item__container {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex
-                    }
-                    .el-descriptions-item__container .el-descriptions-item__content,.el-descriptions-item__container .el-descriptions-item__label {
-                        display:-webkit-inline-box;
-                        display:-ms-inline-flexbox;
-                        display:inline-flex;
-                        -webkit-box-align:baseline;
-                        -ms-flex-align:baseline;
-                        align-items:baseline
-                    }
-                    .el-descriptions-item__container .el-descriptions-item__content {
-                        -webkit-box-flex:1;
-                        -ms-flex:1;
-                        flex:1
-                    }
-                    .el-descriptions-item__label.has-colon::after {
-                        content:':';
-                        position:relative;
-                        top:-.5px
-                    }
-                    .el-descriptions-item__label.is-bordered-label {
-                        font-weight:700;
-                        color:#909399;
-                        background:#fafafa
-                    }
-                    .el-descriptions-item__label:not(.is-bordered-label) {
-                        margin-right:10px
-                    }
-                    .el-descriptions-item__content {
-                        word-break:break-word;
-                        overflow-wrap:break-word
-                    }
-                    .el-result {
-                        display:-webkit-box;
-                        display:-ms-flexbox;
-                        display:flex;
-                        -webkit-box-pack:center;
-                        -ms-flex-pack:center;
-                        justify-content:center;
-                        -webkit-box-align:center;
-                        -ms-flex-align:center;
-                        align-items:center;
-                        -ms-flex-direction:column;
-                        flex-direction:column;
-                        text-align:center;
-                        -webkit-box-sizing:border-box;
-                        box-sizing:border-box;
-                        padding:40px 30px
-                    }
-                    .el-result__icon svg {
-                        width:64px;
-                        height:64px
-                    }
-                    .el-result__title p {
-                        margin:0;
-                        font-size:20px;
-                        color:#303133;
-                        line-height:1.3
-                    }
-                    .el-result__subtitle {
-                        margin-top:10px
-                    }
-                    .el-result__subtitle p {
-                        margin:0;
-                        font-size:14px;
-                        color:#606266;
-                        line-height:1.3
-                    }
-                    .el-result__extra {
-                        margin-top:30px
-                    }
-                    .el-result .icon-success {
-                        fill:#67c23a
-                    }
-                    .el-result .icon-error {
-                        fill:#f56c6c
-                    }
-                    .el-result .icon-info {
-                        fill:#909399
-                    }
-                    .el-result .icon-warning {
-                        fill:#e6a23c
                     }
                     html {
                         font-family:Helvetica Neue,Helvetica,PingFang SC,Hiragino Sans GB,Microsoft YaHei,"\5FAE \8F6F\96C5 \9ED1 ",微软雅黑,Arial,sans-serif
@@ -29347,7 +15458,7 @@ class ButtonFunction:
                         constructor(options = {}) {
                             this.config = {
                                 tickerMessage: 'CN¥39.00',
-                                facePicture: './blivechat_files/noface.gif',
+                                facePicture: 'https://static.hdslb.com/images/member/noface.gif',
                                 messagePrimaryColor: 'rgb(29, 233, 182)',
                                 messageSecondaryColor: 'rgb(0, 191, 165)',
                                 initialPercentage: 100,
@@ -29363,6 +15474,7 @@ class ButtonFunction:
                             this.countdownInterval = null;
                             this.startTime = null;
                             this.element = null;
+                            this.containerEl = null;
 
                             this.init();
                         }
@@ -29379,29 +15491,62 @@ class ButtonFunction:
                             this.element.style.width = "fit-content";
                             this.element.tabIndex = 0;
 
+                            const container = document.createElement('div');
+                            container.className = 'style-scope yt-live-chat-ticker-paid-message-item-renderer';
+                            container.dir = 'ltr';
+                            container.id = 'container';
+
+                            const content = document.createElement('div');
+                            content.className = 'style-scope yt-live-chat-ticker-paid-message-item-renderer';
+                            content.id = 'content';
+                            content.style.color = this.getTextColor();
+                            content.style.border = `3px solid ${this.config.messageSecondaryColor}`;
+                            content.style.setProperty('background', this.config.messagePrimaryColor, 'important');
+                            content.style.setProperty('border-radius', '50px', 'important');
+                            content.style.width = 'fit-content';
+                            content.style.padding = '0 0 0 5px';
+
+                            const photo = document.createElement('yt-img-shadow');
+                            photo.className = 'no-transition style-scope yt-live-chat-ticker-paid-message-item-renderer';
+                            photo.setAttribute('height', '24');
+                            photo.setAttribute('width', '24');
+                            photo.setAttribute('loaded', '');
+                            photo.id = 'author-photo';
+                            photo.style.backgroundColor = 'transparent';
+
+                            const img = document.createElement('img');
+                            img.alt = '';
+                            img.className = 'style-scope yt-img-shadow';
+                            img.height = 24;
+                            img.width = 24;
+                            img.id = 'img';
+                            img.src = this.config.facePicture;
+                            photo.appendChild(img);
+
+                            const textSpan = document.createElement('span');
+                            textSpan.className = 'style-scope yt-live-chat-ticker-paid-message-item-renderer';
+                            textSpan.dir = 'ltr';
+                            textSpan.id = 'text';
+                            textSpan.textContent = this.config.tickerMessage;
+
+                            content.appendChild(photo);
+                            content.appendChild(textSpan);
+                            container.appendChild(content);
+                            this.element.appendChild(container);
+                            this.containerEl = container;
+
                             this.updateElement();
                         }
 
                         updateElement() {
+                            if (!this.containerEl) return;
                             const gradientStyle = `linear-gradient(90deg, ${this.config.messagePrimaryColor}, ${this.config.messagePrimaryColor} ${this.currentPercentage}%, ${this.config.messageSecondaryColor} ${this.currentPercentage}%, ${this.config.messageSecondaryColor})`;
-
-                            this.element.innerHTML = `
-                                <div class="style-scope yt-live-chat-ticker-paid-message-item-renderer" dir="ltr" id="container"
-                                     style="background: ${gradientStyle};">
-                                    <div class="style-scope yt-live-chat-ticker-paid-message-item-renderer" id="content" style="color: ${this.getTextColor()}; border: 3px solid ${this.config.messageSecondaryColor}; background: ${this.config.messagePrimaryColor} !important; border-radius: 50px !important; width: fit-content; padding: 0 0 0 5px;">
-                                        <yt-img-shadow class="no-transition style-scope yt-live-chat-ticker-paid-message-item-renderer" height="24" id="author-photo" loaded="" style="background-color: transparent;" width="24">
-                                            <img alt="" class="style-scope yt-img-shadow" height="24" id="img" src="${this.config.facePicture}" width="24">
-                                        </yt-img-shadow>
-                                        <span class="style-scope yt-live-chat-ticker-paid-message-item-renderer" dir="ltr"
-                                              id="text">${this.config.tickerMessage}</span>
-                                    </div>
-                                </div>
-                            `;
+                            this.containerEl.style.background = gradientStyle;
                         }
 
                         getTextColor() {
                             const primaryColor = this.config.messagePrimaryColor;
-                            const rgbMatch = primaryColor.match(/rgb\((\d+),\s*(\d+),\s*(\d+)\)/);
+                            const rgbMatch = primaryColor.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
 
                             if (rgbMatch) {
                                 const r = parseInt(rgbMatch[1]);
@@ -29550,7 +15695,7 @@ class ButtonFunction:
 
                             const cardElement = MainMessageWebPageElement.querySelector('#card');
                             cardElement.style.display = 'flex';
-                            cardElement.style.setProperty('flex-direction', 'row !important');
+                            cardElement.style.setProperty('flex-direction', 'row', 'important');
                             cardElement.style.setProperty('align-items', 'flex-start');
                             cardElement.style.setProperty('width', '100%');
 
@@ -29731,7 +15876,7 @@ class ButtonFunction:
                             container.innerHTML = '';
 
                             if (typeof content === 'string') {
-                                container.innerHTML = content;
+                                container.textContent = content;
                             } else if (Array.isArray(content)) {
                                 content.forEach(item => {
                                     if (item.type === 'text') {
@@ -29780,7 +15925,7 @@ class ButtonFunction:
                                 const badge = this.createMedal();
                                 badge.setAttribute('is-fan-group', `${data.isFanGroup}`);
                                 badge.setAttribute('medal-name', `${data.fanMedalName}`);
-                                badge.setAttribute('medal-nevel', `${data.fanMedalLevel}`);
+                                badge.setAttribute('medal-level', `${data.fanMedalLevel}`);
                                 badge.style.setProperty('--yt-live-chat-medal-background-color', `linear-gradient(to right, ${data.fanMedalColorStart}, ${data.fanMedalColorEnd})`);
                                 badge.style.setProperty('--yt-live-chat-medal-border-color', data.fanMedalColorBorder);
                                 badge.style.setProperty('--yt-live-chat-medal-text-color', data.fanMedalColorLevel); // 粉丝勋章等级颜色
@@ -29793,7 +15938,6 @@ class ButtonFunction:
                                 medalCard.style.width = 'max-content';
                                 medalCard.style.background = 'var(--yt-live-chat-medal-background-color,#222)';
                                 medalCard.style.border = 'var(--yt-live-chat-medal-border-color,#222) solid 2px';
-                                medalCard.style.border = 'relative';
                                 medalCard.style.setProperty('border-radius', '4px');
                                 medalCard.style.setProperty('display', 'flex');
                                 medalCard.style.setProperty('-ms-flex-direction', 'row');
@@ -29859,10 +16003,10 @@ class ButtonFunction:
                             badge.innerHTML = `
                                 <div class="style-scope yt-live-chat-author-medal-renderer" id="medal-card">
                                     <div class="style-scope yt-live-chat-author-medal-renderer" id="medal-name">
-                                        <!-粉丝勋章名称-->
+                                        <!-- 粉丝勋章名称 -->
                                     </div>
                                     <div class="style-scope yt-live-chat-author-medal-renderer" id="medal-level" >
-                                        <!-粉丝勋章等级-->
+                                        <!-- 粉丝勋章等级 -->
                                     </div>
                                 </div>
                             `;
@@ -30078,7 +16222,7 @@ class ButtonFunction:
 
                                 this.socket = new WebSocket('ws://localhost:"""
         html_content += widget.TextBox.danmuWssProt.Text
-        html_content += """');
+        html_content += r"""');
 
                                 this.socket.onopen = () => {
                                     this.reconnectAttempts = 0;
@@ -30202,11 +16346,11 @@ class ButtonFunction:
                                 case 'live_start':
                                 case 'system':
                                     const sysMessageInfo = {
+                                        uName: '系统消息',
                                         facePictureX: '40',  // 头像宽度px
                                         facePictureY: '40',  // 头像高度px
-                                        authorType: 'moderator',
-                                        privilegeType: '0',
-                                        authorName: '系统消息',
+                                        identityTitle: 'moderator',
+                                        privilegeLevel: '0',
                                         sendTime: time,
                                         messageData: data.messageData,
                                         isAdmin: true,
@@ -30286,6 +16430,9 @@ class ButtonFunction:
                                     // 创建付费消息
                                     itemContainer.appendChild(chatBuilder.createPaidMessage(giftMessageInfo));
                                     tickerContainer.appendChild(manager.createTicker(giftMessageInfo).getElement());
+                                    if (itemContainer.children.length > this.maxMessages * 1.2) {
+                                        this.cleanupOldMessages();
+                                    }
                                     break;
                             }
                             this.scrollToBottom();
@@ -30317,7 +16464,12 @@ class ButtonFunction:
                                     console.log('舰长消息:', membershipMessageInfo);
                                     break;
                             }
-                            itemContainer.appendChild(membershipMessage);
+                            if (membershipMessage) {
+                                itemContainer.appendChild(membershipMessage);
+                                if (itemContainer.children.length > this.maxMessages * 1.2) {
+                                    this.cleanupOldMessages();
+                                }
+                            }
                             this.scrollToBottom();
                         }
 
@@ -30334,391 +16486,313 @@ class ButtonFunction:
             </body>
         </html>
         """
-        with open(GlobalVariableOfData.scriptsDataDirpath / "danmu.html", "w", encoding='UTF-8') as f:
+        danmu_html_path = Path(GlobalVariableOfData.scriptsDataDirpath) / "danmu.html"
+        danmu_html_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(danmu_html_path, "w", encoding='UTF-8') as f:
             f.write(html_content)
-        url = f"file:///{GlobalVariableOfData.scriptsDataDirpath / 'danmu.html'}"
+        url = danmu_html_path.resolve().as_uri()
         width = 600
         height = 1080
         source_name = "bilibili弹幕"
-        # 创建浏览器源
-        GlobalVariableOfData.browserSource = obs.obs_source_create(
-            "browser_source", source_name, None, None
-        )
-        # 基本设置
-        obs.obs_data_set_string(GlobalVariableOfData.script_settings, "url", url)
-        obs.obs_data_set_string(GlobalVariableOfData.script_settings, "css", widget.TextBox.danmuWebCss.Text)
-        obs.obs_data_set_int(GlobalVariableOfData.script_settings, "width", width)
-        obs.obs_data_set_int(GlobalVariableOfData.script_settings, "height", height)
-        obs.obs_data_set_bool(GlobalVariableOfData.script_settings, "shutdown", False)  # 不关闭源
-        obs.obs_data_set_bool(GlobalVariableOfData.script_settings, "restart_when_active", False)  # 激活时不重启
-        # 应用设置
-        obs.obs_source_update(GlobalVariableOfData.browserSource, GlobalVariableOfData.script_settings)
-        log_save(obs.LOG_INFO, f"浏览器源配置完成 - URL: {url}, 尺寸: {width}x{height}")
-        if not GlobalVariableOfData.browserSource:
-            log_save(obs.LOG_INFO, "错误: 未创建浏览器源")
+        # 创建浏览器源（使用独立 obs_data_t，避免污染脚本自身的 script_settings）
+        browser_source = obs.obs_source_create("browser_source", source_name, None, None)
+        if not browser_source:
+            log_save(obs.LOG_ERROR, "错误: 未创建浏览器源")
             return False
-        # 获取当前场景
+        GlobalVariableOfData.browserSource = browser_source
+        browser_settings = obs.obs_data_create()
+        try:
+            obs.obs_data_set_string(browser_settings, "url", url)
+            obs.obs_data_set_string(browser_settings, "css", widget.TextBox.danmuWebCss.Text)
+            obs.obs_data_set_int(browser_settings, "width", width)
+            obs.obs_data_set_int(browser_settings, "height", height)
+            obs.obs_data_set_bool(browser_settings, "shutdown", False)  # 不关闭源
+            obs.obs_data_set_bool(browser_settings, "restart_when_active", False)  # 激活时不重启
+            obs.obs_source_update(browser_source, browser_settings)
+        finally:
+            obs.obs_data_release(browser_settings)
+        log_save(obs.LOG_INFO, f"浏览器源配置完成 - URL: {url}, 尺寸: {width}x{height}")
+
         current_scene = obs.obs_frontend_get_current_scene()
         if not current_scene:
-            log_save(obs.LOG_INFO, "无法获取当前场景")
-            return False
-        scene = obs.obs_scene_from_source(current_scene)
-        if scene:
-            # 添加到场景
-            obs.obs_scene_add(scene, GlobalVariableOfData.browserSource)
-            log_save(obs.LOG_INFO, f"已将浏览器源 '{source_name}' 添加到当前场景")
-
-            # 释放引用（场景现在持有源的引用）
-            obs.obs_source_release(GlobalVariableOfData.browserSource)
+            log_save(obs.LOG_WARNING, "无法获取当前场景")
+            obs.obs_source_release(browser_source)
             GlobalVariableOfData.browserSource = None
-        else:
-            log_save(obs.LOG_INFO, "无法获取场景对象")
-        # 释放场景源
-        obs.obs_source_release(current_scene)
+            return False
+        try:
+            scene = obs.obs_scene_from_source(current_scene)
+            if scene:
+                obs.obs_scene_add(scene, browser_source)
+                log_save(obs.LOG_INFO, f"已将浏览器源 '{source_name}' 添加到当前场景")
+            else:
+                log_save(obs.LOG_WARNING, "无法获取场景对象")
+                return False
+        finally:
+            obs.obs_source_release(browser_source)
+            GlobalVariableOfData.browserSource = None
+            obs.obs_source_release(current_scene)
         return True
 
     @staticmethod
     def button_function_start_danmu(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        # -----------------------------------------------------------------------------------------------------------
-        # 弹幕数据设置-------------------------------------------------------------------------------------------------
+        # 弹幕数据设置
         ButtonFunction.button_function_setting_danmu_data()
-        # -----------------------------------------------------------------------------------------------------------
-        # 弹幕样式设置-------------------------------------------------------------------------------------------------
-        ButtonFunction.button_function_apply_danmu_css()
-        # -----------------------------------------------------------------------------------------------------------
-        # 弹幕转发服务端口----------------------------------------------------------------------------------------------
-        ButtonFunction.button_function_confirm_danmu_wss_port()
-        # -----------------------------------------------------------------------------------------------------------
-        # 确认直播间---------------------------------------------------------------------------------------------------
-        if not ButtonFunction.button_function_add_danmu_roomid():
+        # 弹幕样式设置
+        ButtonFunction.button_function_apply_danmu_css(_refresh=False)
+        # 弹幕转发服务端口
+        if not ButtonFunction.button_function_confirm_danmu_wss_port(_refresh=False):
             return False
-        # -----------------------------------------------------------------------------------------------------------
-        # 启动弹幕服务-------------------------------------------------------------------------------------------------
+        # 确认直播间
+        if not ButtonFunction.button_function_add_danmu_roomid(_refresh=False):
+            return False
+        # 启动弹幕服务（内部统一刷新弹幕控件 UI，避免重复刷新）
         ButtonFunction.button_function_start_danmu_forwarding_service()
-        # -----------------------------------------------------------------------------------------------------------
-        # 添加网页源-------------------------------------------------------------------------------------------------
+        # 添加网页源
         ButtonFunction.button_function_add_danmu_browser()
-
         return True
 
     @staticmethod
     def button_function_stop_danmu_forwarding_service(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        # -----------------------------------------------------------------------------------------------------------
-        # 停止弹幕转发-------------------------------------------------------------------------------------------------
-        if GlobalVariableOfData.danmu_run_status == 2:
-            GlobalVariableOfData.danmu_running = False
-            log_save(obs.LOG_INFO, "尝试关闭弹幕服务")
-        elif GlobalVariableOfData.danmu_run_status == 1:
-            log_save(obs.LOG_INFO, "弹幕服务关闭失败，弹幕服务正在启动中")
+        # 立即停止弹幕转发服务
+        if GlobalVariableOfData.danmu_run_status in (1, 2) or GlobalVariableOfData.danmu_running:
+            log_save(obs.LOG_INFO, "尝试立即关闭弹幕服务")
+            ButtonFunction._stop_danmu_service_sync()
         else:
             log_save(obs.LOG_INFO, "弹幕服务关闭失败，弹幕服务未运行")
-        # -----------------------------------------------------------------------------------------------------------
-        # 更新脚本控制台中的控件-----------------------------------------------------------------------------------------
-        GlobalVariableOfData.update_widget_for_props_dict = {
+
+        ButtonFunction._refresh_ui({
             "danmu_props": {
                 widget.DigitalDisplay.danmuNumCommentsClient.Name,
                 widget.DigitalDisplay.danmuIntervalNumCommentsClient.Name,
                 widget.TextBox.danmuWssProt.Name,
             }
-        }
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        })
         return True
 
     @staticmethod
     def button_function_remove_danmu_browser(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        # -----------------------------------------------------------------------------------------------------------
-        # 移除浏览器源-------------------------------------------------------------------------------------------------
+        # 移除浏览器源
         current_scene = obs.obs_frontend_get_current_scene()
-        """当前场景"""
         if not current_scene:
             log_save(obs.LOG_WARNING, "无法获取当前场景")
             return False
-        scene = obs.obs_scene_from_source(current_scene)
-        if scene:
-            # 获取场景中的所有场景项
-            scene_items = obs.obs_scene_enum_items(scene)
-            if scene_items:
-                for item in scene_items:
-                    source = obs.obs_sceneitem_get_source(item)
-                    if source:
-                        source_id = obs.obs_source_get_id(source)
-                        # 检查是否为浏览器源
-                        if source_id == "browser_source":
-                            source_name = obs.obs_source_get_name(source)
-                            if source_name:
-                                log_save(obs.LOG_DEBUG, f"找到浏览器源: {source_name}")
-                                if "bilibili弹幕" in source_name:
+        try:
+            scene = obs.obs_scene_from_source(current_scene)
+            if scene:
+                scene_items = obs.obs_scene_enum_items(scene)
+                if scene_items:
+                    try:
+                        found = False
+                        for item in scene_items:
+                            source = obs.obs_sceneitem_get_source(item)
+                            if source and obs.obs_source_get_id(source) == "browser_source":
+                                source_name = obs.obs_source_get_name(source)
+                                if source_name and "bilibili弹幕" in source_name:
                                     log_save(obs.LOG_INFO, f"从场景中移除浏览器源: {source_name}")
-                                    # 在场景中查找指定名称的源
-                                    source = obs.obs_scene_find_source(scene, source_name)
-                                    if source:
-                                        # 从场景中移除源
-                                        obs.obs_sceneitem_remove(source)
-                                        log_save(obs.LOG_INFO, f"已从场景中移除浏览器源: {source_name}")
-                                        break
-                else:
-                    log_save(obs.LOG_INFO, "bilibili弹幕源未创建")
-                # 释放场景项列表
-                obs.sceneitem_list_release(scene_items)
-        else:
-            log_save(obs.LOG_WARNING, "无法获取场景对象")
-        # 释放场景源
-        obs.obs_source_release(current_scene)
+                                    obs.obs_sceneitem_remove(item)
+                                    log_save(obs.LOG_INFO, f"已从场景中移除浏览器源: {source_name}")
+                                    found = True
+                                    break
+                        if not found:
+                            log_save(obs.LOG_INFO, "bilibili弹幕源未创建")
+                    finally:
+                        obs.sceneitem_list_release(scene_items)
+            else:
+                log_save(obs.LOG_WARNING, "无法获取场景对象")
+        finally:
+            obs.obs_source_release(current_scene)
         return True
 
     @staticmethod
     def button_function_stop_danmu(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        # -----------------------------------------------------------------------------------------------------------
-        # 停止弹幕转发-------------------------------------------------------------------------------------------------
+        # 停止弹幕转发
         ButtonFunction.button_function_stop_danmu_forwarding_service()
-        # -----------------------------------------------------------------------------------------------------------
-        # 移除浏览器源-------------------------------------------------------------------------------------------------
+        # 移除浏览器源
         ButtonFunction.button_function_remove_danmu_browser()
-
         return True
 
     @staticmethod
     def button_function_merge_emoticons(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
         danmu_emoticons = obs.obs_data_get_string(
             GlobalVariableOfData.script_settings, widget.ComboBox.danmuEmoticons.Name
         )
+        if not danmu_emoticons:
+            log_save(obs.LOG_WARNING, "当前未选择表情")
+            return False
+        try:
+            emoji_text = json.loads(danmu_emoticons).get("emoji", "")
+        except Exception as e:
+            log_save(obs.LOG_WARNING, f"解析表情数据失败: {e}")
+            return False
+        if not emoji_text:
+            return False
         send_danmu_t_source = obs.obs_data_get_string(
             GlobalVariableOfData.script_settings, widget.TextBox.danmuSendText.Name
         )
         obs.obs_data_set_string(
             GlobalVariableOfData.script_settings,
             widget.TextBox.danmuSendText.Name,
-            send_danmu_t_source + json.loads(danmu_emoticons)["emoji"]
+            send_danmu_t_source + emoji_text
         )
         return True
 
     @staticmethod
     def button_function_danmu_send(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
         send_danmu_t_source = obs.obs_data_get_string(
             GlobalVariableOfData.script_settings, widget.TextBox.danmuSendText.Name
         )
-        # -----------------------------------------------------------------------------------------------------------
-        # 确认直播间---------------------------------------------------------------------------------------------------
+        if not send_danmu_t_source or not send_danmu_t_source.strip():
+            log_save(obs.LOG_WARNING, "弹幕发送内容为空")
+            return False
+        # 确认直播间
         if not ButtonFunction.button_function_add_danmu_roomid():
             return False
-        # -----------------------------------------------------------------------------------------------------------
-        # 发送弹幕----------------------------------------------------------------------------------------------------
-        send_danmu_ts = [seg for seg in re.split("\n", send_danmu_t_source) if seg]
-        emjio_list = list(widget.ComboBox.danmuEmoticons.Dictionary.keys())
+        w_s_a = get_w_s_a()
+        if not w_s_a or not widget.ComboBox.danmuRoom.Value or not str(widget.ComboBox.danmuRoom.Value).isdigit():
+            log_save(obs.LOG_ERROR, "未登录或弹幕直播间无效，无法发送弹幕")
+            return False
+        target_room_id = int(widget.ComboBox.danmuRoom.Value)
+
+        send_danmu_ts = [seg for seg in send_danmu_t_source.splitlines() if seg]
+        emoji_set = set(widget.ComboBox.danmuEmoticons.Dictionary.keys())
 
         def run():
-            def fastout(send_danmaku_return, send_danmu_t):
-                log_save(obs.LOG_INFO, f"{send_danmaku_return['error']}")
-                while send_danmaku_return["api_code"] == 10030:
-                    time.sleep(0.3)
-                    log_save(obs.LOG_INFO, f"再次尝试发送")
-                    send_danmaku_return = get_w_s_a().send_danmu(
-                        int(widget.ComboBox.danmuRoom.Value), send_danmu_t
-                    )
-                    if send_danmaku_return["success"]:
-                        log_save(obs.LOG_INFO, f"发送成功")
-                    elif send_danmaku_return["api_code"] == 1003212:
-                        lenout(send_danmaku_return, send_danmu_t)
+            max_rate_retries = 5
 
-                    else:
-                        log_save(obs.LOG_INFO, f"{send_danmaku_return['message']}{send_danmaku_return['error']}")
+            def fastout(send_danmaku_return, send_danmu_t):
+                log_save(obs.LOG_INFO, f"{send_danmaku_return.get('error', '')}")
+                retries = 0
+                while send_danmaku_return.get("api_code") == 10030 and retries < max_rate_retries:
+                    retries += 1
+                    time.sleep(0.5)
+                    log_save(obs.LOG_INFO, f"再次尝试发送 ({retries}/{max_rate_retries})")
+                    send_danmaku_return = w_s_a.send_danmu(target_room_id, send_danmu_t)
+                    if send_danmaku_return.get("success"):
+                        log_save(obs.LOG_INFO, "发送成功")
+                        return True
+                    elif send_danmaku_return.get("api_code") == 1003212:
+                        return lenout(send_danmaku_return, send_danmu_t)
+                    elif send_danmaku_return.get("api_code") != 10030:
+                        log_save(obs.LOG_INFO, f"{send_danmaku_return.get('message', '')}{send_danmaku_return.get('error', '')}")
                         return False
+                if send_danmaku_return.get("api_code") == 10030:
+                    log_save(obs.LOG_WARNING, f"弹幕发送频率限制，已达最大重试次数({max_rate_retries})")
+                    return False
                 return True
 
+            def _send_chunk(chunk_text: str) -> bool:
+                log_save(obs.LOG_INFO, f"发送：{chunk_text}")
+                res = w_s_a.send_danmu(target_room_id, chunk_text)
+                if res.get("success"):
+                    log_save(obs.LOG_INFO, "发送成功")
+                    return True
+                if res.get("api_code") == 10030:
+                    return fastout(res, chunk_text)
+                log_save(obs.LOG_INFO, f"{res.get('message', '')}{res.get('error', '')}")
+                return False
+
             def lenout(send_danmaku_return, send_danmu_t):
-                log_save(obs.LOG_INFO, f"{send_danmaku_return['error']}")
+                log_save(obs.LOG_INFO, f"{send_danmaku_return.get('error', '')}")
                 str_len_max = 40
-
-                # 使用正则分割，保留表情和普通文本
-                pattern = r'(\[.*?\])'
-                segments = re.split(pattern, send_danmu_t)
-                segments = [seg for seg in segments if seg]  # 过滤空字符串
-
-                # 处理分割后的片段
+                segments = [seg for seg in re.split(r'(\[.*?\])', send_danmu_t) if seg]
                 processed_segments = []
                 for seg in segments:
                     if seg.startswith("[") and seg.endswith("]") and len(seg) <= str_len_max:
-                        # 表情或特殊标记，整体保留
                         processed_segments.append(seg)
                     else:
-                        # 普通文本，按字符拆分
                         processed_segments.extend(list(seg))
 
-                # 分组发送
                 current_group = []
                 current_length = 0
-
                 for seg in processed_segments:
-                    seg_length = 1 if seg in emjio_list else len(seg)
-
+                    seg_length = 1 if seg in emoji_set else len(seg)
                     if current_length + seg_length <= str_len_max:
                         current_group.append(seg)
                         current_length += seg_length
                     else:
-                        # 发送当前分组
-                        if current_group:
-                            log_save(obs.LOG_INFO, f"发送：{''.join(current_group)}")
-                            send_danmaku_return = get_w_s_a().send_danmu(
-                                int(widget.ComboBox.danmuRoom.Value),
-                                ''.join(current_group)
-                            )
-                            if send_danmaku_return["success"]:
-                                log_save(obs.LOG_INFO, f"发送成功")
-                            elif send_danmaku_return["api_code"] == 10030:
-                                if not fastout(send_danmaku_return, ''.join(current_group)):
-                                    return False
-                            else:
-                                log_save(obs.LOG_INFO,
-                                         f"{send_danmaku_return['message']}{send_danmaku_return['error']}")
-                                return False
-                        # 开始新分组
+                        if current_group and not _send_chunk(''.join(current_group)):
+                            return False
                         current_group = [seg]
                         current_length = seg_length
-
-                # 发送最后一组
-                if current_group:
-                    log_save(obs.LOG_INFO, f"发送：{''.join(current_group)}")
-                    send_danmaku_return = get_w_s_a().send_danmu(
-                        int(widget.ComboBox.danmuRoom.Value),
-                        ''.join(current_group)
-                    )
-                    if send_danmaku_return["success"]:
-                        log_save(obs.LOG_INFO, f"发送成功")
-                    elif send_danmaku_return["api_code"] == 10030:
-                        if not fastout(send_danmaku_return, ''.join(current_group)):
-                            return False
-                    else:
-                        log_save(obs.LOG_INFO, f"{send_danmaku_return['message']}{send_danmaku_return['error']}")
-                        return False
+                if current_group and not _send_chunk(''.join(current_group)):
+                    return False
                 return True
 
             for send_danmu_t in send_danmu_ts:
-                send_danmaku_return = get_w_s_a().send_danmu(int(widget.ComboBox.danmuRoom.Value), send_danmu_t)
+                send_danmaku_return = w_s_a.send_danmu(target_room_id, send_danmu_t)
                 log_save(obs.LOG_INFO, f"发送：{send_danmu_t}")
-                if send_danmaku_return["success"]:
-                    log_save(obs.LOG_INFO, f"发送成功")
-                elif send_danmaku_return["api_code"] == 10030:
+                if send_danmaku_return.get("success"):
+                    log_save(obs.LOG_INFO, "发送成功")
+                elif send_danmaku_return.get("api_code") == 10030:
                     if not fastout(send_danmaku_return, send_danmu_t):
-                        return False
-                elif send_danmaku_return["api_code"] == 1003212:
+                        return
+                elif send_danmaku_return.get("api_code") == 1003212:
                     if not lenout(send_danmaku_return, send_danmu_t):
-                        return False
+                        return
                 else:
-                    log_save(obs.LOG_INFO, f"{send_danmaku_return['message']}{send_danmaku_return['error']}")
-            clear_cache()
+                    log_save(obs.LOG_INFO, f"{send_danmaku_return.get('message', '')}{send_danmaku_return.get('error', '')}")
 
-        ds = threading.Thread(target=run)
-        ds.daemon = True
+        ds = threading.Thread(target=run, daemon=True)
         ds.start()
         obs.obs_data_set_string(GlobalVariableOfData.script_settings, widget.TextBox.danmuSendText.Name, "")
         return True
 
     @staticmethod
     def button_function_update_script_set(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
         widget.CheckBox.linkStreamLiveStart.Bool = obs.obs_data_get_bool(
             GlobalVariableOfData.script_settings, widget.CheckBox.linkStreamLiveStart.Name
         )
-        is_link_stream_live_start = "1" if widget.CheckBox.linkStreamLiveStart.Bool else "0"
-
         widget.CheckBox.linkStreamLiveStop.Bool = obs.obs_data_get_bool(
             GlobalVariableOfData.script_settings, widget.CheckBox.linkStreamLiveStop.Name
         )
-        is_link_stream_live_stop = "1" if widget.CheckBox.linkStreamLiveStop.Bool else "0"
-
         widget.CheckBox.autoFillStreamServer.Bool = obs.obs_data_get_bool(
             GlobalVariableOfData.script_settings, widget.CheckBox.autoFillStreamServer.Name
         )
-        is_auto_fill_stream_server = "1" if widget.CheckBox.autoFillStreamServer.Bool else "0"
-
         widget.CheckBox.resetDanmuSource.Bool = obs.obs_data_get_bool(
             GlobalVariableOfData.script_settings, widget.CheckBox.resetDanmuSource.Name
         )
-        is_reset_danmu_source = "1" if widget.CheckBox.resetDanmuSource.Bool else "0"
-
         setting = "/".join([
-            is_link_stream_live_start,
-            is_link_stream_live_stop,
-            is_auto_fill_stream_server,
-            is_reset_danmu_source,
+            "1" if widget.CheckBox.linkStreamLiveStart.Bool else "0",
+            "1" if widget.CheckBox.linkStreamLiveStop.Bool else "0",
+            "1" if widget.CheckBox.autoFillStreamServer.Bool else "0",
+            "1" if widget.CheckBox.resetDanmuSource.Bool else "0",
         ])
         get_c_d_m().add_data("system", "scriptSetting", setting, 1)
-        log_save(obs.LOG_INFO, f"弹幕默认值更改：{setting}")
+        log_save(obs.LOG_INFO, f"脚本设置已更新：{setting}")
         clear_cache()
         return False
 
     @staticmethod
     def button_function_set_widget_visibility(*args):
-        if len(args) == 2:
-            props = args[0]
-            prop = args[1]
-        if len(args) == 3:
-            settings = args[2]
-        widget_visibility_dict_old = get_c_d_m().get_data(get_b_u_c_m().get_default_user_id(), "widgetVisibility")
-        widget_visibility_old_dict = json.loads(widget_visibility_dict_old[0])
+        default_uid = get_b_u_c_m().get_default_user_id()
+        if not default_uid:
+            return False
+        widget_visibility_dict_old = get_c_d_m().get_data(default_uid, "widgetVisibility")
+        try:
+            widget_visibility_old_dict = json.loads(widget_visibility_dict_old[0]) if widget_visibility_dict_old else {}
+        except Exception:
+            widget_visibility_old_dict = {}
+
         widget_visibility_dict = {}
         for w in widget.get_sorted_controls():
-            if w.ControlType == "Group":
-                if w.Type == obs.OBS_GROUP_CHECKABLE:
-                    widget_visibility_dict[w.GroupProps] = "1" if obs.obs_data_get_bool(
-                        GlobalVariableOfData.script_settings, w.Name) else "0"
-        widget_visibility_dict_ = json.dumps(widget_visibility_dict, ensure_ascii=False)
-        get_c_d_m().add_data(get_b_u_c_m().get_default_user_id(), "widgetVisibility", widget_visibility_dict_, 1)
-        updata_ps_list = [key for key in widget_visibility_dict if
-                          key in widget_visibility_old_dict and widget_visibility_dict[key] !=
-                          widget_visibility_old_dict[key]]
+            if w.ControlType == "Group" and w.Type == obs.OBS_GROUP_CHECKABLE:
+                widget_visibility_dict[w.GroupProps] = "1" if obs.obs_data_get_bool(
+                    GlobalVariableOfData.script_settings, w.Name) else "0"
+        get_c_d_m().add_data(default_uid, "widgetVisibility", json.dumps(widget_visibility_dict, ensure_ascii=False), 1)
+
+        # 未曾保存过的分组默认可见 ("1")，确保首次取消勾选即可精确局部刷新
+        updata_ps_list = [
+            key for key, val in widget_visibility_dict.items()
+            if str(val) != str(widget_visibility_old_dict.get(key, "1"))
+        ]
 
         clear_cache()
-
-        # 更新脚本控制台中的控件
-        GlobalVariableOfData.update_widget_for_props_dict = {}
-        for updata_ps in updata_ps_list:
-            GlobalVariableOfData.update_widget_for_props_dict[updata_ps] = widget.props_Collection[updata_ps]
-        log_save(obs.LOG_INFO, f"更新控件配置信息")
-        script_defaults(GlobalVariableOfData.script_settings)
-        # 更新脚本用户小部件
-        log_save(obs.LOG_INFO, f"更新控件UI")
-        update_ui_interface_data()
-        GlobalVariableOfData.update_widget_for_props_dict = widget.props_Collection
+        update_props = {
+            ps: widget.props_Collection[ps]
+            for ps in updata_ps_list
+            if ps in widget.props_Collection
+        }
+        ButtonFunction._refresh_ui(update_props if update_props else widget.props_Collection)
         return True
 
 
