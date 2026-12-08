@@ -30,6 +30,7 @@ import string
 # import threading
 import time
 import urllib
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Literal, Union, List, Any, Callable, Iterator
@@ -2921,6 +2922,7 @@ class BilibiliApiMaster:
         self.cookies = cookie2dict(cookie)
         self.cookie = cookie
         self.csrf = self.cookies.get("bili_jct", "")
+        self.buvid3 = self.cookies.get("buvid3", "")
         self.sslVerification = ssl_verification
         self._room_id = None
 
@@ -3350,7 +3352,9 @@ class BilibiliApiMaster:
         @return:
         """
         api = "https://api.live.bilibili.com/xlive/app-blink/v2/room/AnchorChangeRoomArea"
-        headers = self.headers
+        headers = self.headers.copy()
+        if self.buvid3:
+            headers["buvid"] = self.buvid3
         csrf = self.csrf
         AnchorChangeRoomArea_data = {
             "platform": "pc",
@@ -3359,8 +3363,42 @@ class BilibiliApiMaster:
             "csrf": csrf,
             "csrf_token": csrf,
         }
-        ChangeRoomArea_ReturnValue = requests.post(verify=self.sslVerification, url = api, headers=headers, params=AnchorChangeRoomArea_data).json()
+        ChangeRoomArea_ReturnValue = requests.post(
+            verify=self.sslVerification,
+            url=api,
+            headers=headers,
+            params=AnchorChangeRoomArea_data,
+            timeout=30,
+        ).json()
         return ChangeRoomArea_ReturnValue
+
+    def _ensure_buvid3(self) -> str:
+        """
+        确保当前会话具备设备标识 buvid3。
+
+        若已登录的旧配置缺少 buvid3，则通过官方 spi 接口补全并写入当前实例的
+        cookie/headers，避免开播请求缺失 buvid 头导致频繁触发 60024 人脸认证。
+        """
+        if self.buvid3:
+            return self.buvid3
+        try:
+            spi_resp = requests.get(
+                url="https://api.bilibili.com/x/frontend/finger/spi",
+                headers=self.headers,
+                verify=self.sslVerification,
+                timeout=10,
+            )
+            spi_data = (spi_resp.json() or {}).get("data") or {}
+            b3 = spi_data.get("b_3")
+            if b3:
+                self.buvid3 = str(b3)
+                self.cookies["buvid3"] = self.buvid3
+                if "buvid3=" not in self.cookie:
+                    self.cookie = f"{self.cookie}; buvid3={self.buvid3}" if self.cookie else f"buvid3={self.buvid3}"
+                    self.headers["cookie"] = self.cookie
+        except Exception:
+            pass
+        return self.buvid3
 
     # 直播姬版本缓存（类级别，避免每次开播都请求）
     _livehime_version_cache = {"version": "", "build": 0, "ts": 0.0}
@@ -3385,7 +3423,7 @@ class BilibiliApiMaster:
                 "system_version": 2,
                 "ts": int(time.time()),
             }
-            query = "&".join("{}={}".format(k, v) for k, v in sorted(params.items()))
+            query = urllib.parse.urlencode(sorted(params.items()))
             params["sign"] = hashlib.md5((query + "af125a0d5279fd576c1b4418a3e8276d").encode("utf-8")).hexdigest()
             response = requests.get(
                 url="https://api.live.bilibili.com/xlive/app-blink/v1/liveVersionInfo/getHomePageLiveVersion",
@@ -3407,33 +3445,68 @@ class BilibiliApiMaster:
 
     def start_live(self, area_id: int,  platform: Literal["pc_link", "web_link", "android_link"]):
         """
-        开始直播
+        开始直播（模拟官方客户端请求，避免每次开播触发 60024 人脸认证）
         Args:
             area_id: 二级分区id
             platform: 直播平台
         Returns:
         """
         api = "https://api.live.bilibili.com/room/v1/Room/startLive"
-        headers = self.headers
         csrf = self.csrf
+
         # ---- 动态获取最新直播姬版本（版本过旧会触发 60024 人脸认证） ----
         livehime_version, livehime_build = self.get_latest_livehime_version()
-        headers = dict(headers)  # 复制，避免污染 self.headers
-        if platform == "pc_link":
-            headers["User-Agent"] = "LiveHime/{} os/Windows pc_app/livehime build/{} osVer/10.0_x86_64".format(livehime_version, livehime_build)
 
+        # ---- 平台配置映射（对齐多文件版 bilibili_live_multi.py） ----
+        platform_config = {
+            "pc_link": {
+                "user_agent": f"LiveHime/{livehime_version} os/Windows pc_app/livehime build/{livehime_build} osVer/10.0_x86_64",
+                "build": str(livehime_build),
+                "version": livehime_version,
+            },
+            "web_link": {
+                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "build": str(livehime_build),
+                "version": livehime_version,
+            },
+            "android_link": {
+                "user_agent": "BiliApp/7.20.0 (Android 13; Pixel 6)",
+                "build": str(livehime_build),
+                "version": livehime_version,
+            },
+        }
+        config = platform_config.get(platform, platform_config["pc_link"])
+
+        # 确保设备标识 buvid3 存在，并在复制后的请求头中附带客户端指纹
+        buvid3 = self._ensure_buvid3()
+
+        # ---- 复制请求头，避免污染原始 self.headers ----
+        headers = self.headers.copy()
+        headers["User-Agent"] = config["user_agent"]
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+        # 添加 buvid 头部（如果有）
+        if buvid3:
+            headers["buvid"] = buvid3
+
+        # 添加 X-Event-TraceID（模拟直播姬）
+        if platform == "pc_link":
+            headers["X-Event-TraceID"] = f"PC_LINK:{uuid.uuid4()}:{int(time.time() * 1000)}"
+
+        # ---- 构建请求参数（包含 type=2 和 version） ----
         startLivedata = {
             "access_key": "",  # 留空
             "appkey": "aae92bc66f3edfab",  # 固定应用密钥
             "platform": platform,  # 直播姬（pc）：pc_link、web在线直播：web_link、bililink：android_link
             "room_id": self.get_room_highlight_state(),
             "area_v2": area_id,
-            "build": str(livehime_build),  # 客户端版本号（动态获取最新直播姬版本）
-            "version": livehime_version,
+            "build": config["build"],  # 客户端版本号（动态获取最新直播姬版本）
             "backup_stream": 0,
             "csrf": csrf,
             "csrf_token": csrf,
-            "ts": str(int(time.time()))  # 当前UNIX时间戳
+            "ts": str(int(time.time())),  # 当前UNIX时间戳
+            "type": 2,  # 官方客户端抓包参数（缺失易触发 60024 人脸认证）
+            "version": config["version"],  # 版本参数
         }
 
         # 对参数按字典序排序
@@ -3448,7 +3521,13 @@ class BilibiliApiMaster:
 
         # 添加签名到参数
         startLivedata["sign"] = md5_sign
-        startLive_ReturnValue = requests.post(verify=self.sslVerification, url = api, headers=headers, params=startLivedata).json()
+        startLive_ReturnValue = requests.post(
+            verify=self.sslVerification,
+            url=api,
+            headers=headers,
+            params=startLivedata,
+            timeout=30,
+        ).json()
         return startLive_ReturnValue
 
     def stop_live(self,  platform: Literal["pc_link", "web_link", "android_link"]):
@@ -5320,12 +5399,13 @@ def button_function_face_auth():
     # 创建用户配置文件实例
     b_u_l_c = BilibiliUserLogsIn2ConfigFile(config_path=GlobalVariableOfData.scriptsUsersConfigFilepath)
     # 获取登录用户的uid
-    uid = b_u_l_c.get_users()[0]
+    users = b_u_l_c.get_users()
+    uid = users.get(0) if users else None
     log_save(0, f"获取登录用户的uid：{uid}")
-    # 获取人脸认证的链接
-    qr_url = f"https://www.bilibili.com/blackboard/live/face-auth-middle.html?source_event=400&mid={uid}"
-    log_save(0, f"获取人脸认证的链接：{qr_url}")
     if uid:
+        # 获取人脸认证的链接
+        qr_url = f"https://www.bilibili.com/blackboard/live/face-auth-middle.html?source_event=400&mid={uid}"
+        log_save(0, f"获取人脸认证的链接：{qr_url}")
         # 获取二维码对象
         qr = qr_text8pil_img(qr_url)
         qr['img'].show()
@@ -6136,14 +6216,23 @@ def button_function_start_live():
     # 获取开播平台
     live_streaming_platform = obs.obs_data_get_string(GlobalVariableOfData.script_settings, 'live_streaming_platform_comboBox') or "pc_link"
     log_save(0, f"使用【{live_streaming_platform}】平台 开播")
-    start_live = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(cookies)).start_live(int(sub_live_area_combobox_value), live_streaming_platform)
+    api_master = BilibiliApiMaster(ssl_verification=GlobalVariableOfData.sslVerification, cookie=dict2cookie(cookies))
+    start_live = api_master.start_live(int(sub_live_area_combobox_value), live_streaming_platform)
+    # 若旧配置缺少 buvid3 且本次开播已自动补全，则回写配置，保持设备指纹稳定以减少 60024 人脸认证
+    if not cookies.get("buvid3") and api_master.buvid3:
+        try:
+            updated_cookies = dict(cookies)
+            updated_cookies["buvid3"] = api_master.buvid3
+            b_u_l_c.update_user(updated_cookies, set_default_user_is=False)
+        except Exception as e:
+            log_save(2, f"保存自动补全的 buvid3 失败：{e}")
     log_save(0, f"开播返回：{start_live}")
-    if start_live["code"] == 0:
+    if start_live.get("code") == 0:
         log_save(0, f"开播成功。")
     else:
-        if start_live["code"] == 60024:
+        if start_live.get("code") == 60024:
             button_function_face_auth()
-        log_save(3, f"开播失败：【{start_live['message']}】。")
+        log_save(3, f"开播失败：【{start_live.get('message', start_live)}】。")
         return True
 
     # 推流地址

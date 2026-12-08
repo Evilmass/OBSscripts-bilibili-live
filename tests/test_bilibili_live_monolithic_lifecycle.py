@@ -1,5 +1,6 @@
 """bilibili_live_monolithic.py 全生命周期与关键回归测试（使用严格模拟的 obspython）。"""
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -672,6 +673,160 @@ class MonolithicLifecycleTests(unittest.TestCase):
              patch.object(self.mod.requests, "post", side_effect=fake_post):
             self.assertTrue(self.mod.button_function_start_sub_area())
             self.assertTrue(self.mod.widget.ComboBox.roomSubArea.Enabled)
+
+    def test_start_live_pc_link_emulates_livehime_protocol_and_signs_type_2(self):
+        self.mod.BilibiliApiMaster._livehime_version_cache = {"version": "", "build": 0, "ts": 0.0}
+        cookie_str = self.mod.dict2cookie(self.sample_cookies)
+        api = self.mod.BilibiliApiMaster(cookie=cookie_str, ssl_verification=True)
+        self.assertEqual(api.buvid3, "dev-buvid3")
+        original_headers = dict(api.headers)
+
+        captured = {}
+
+        def fake_get(**kwargs):
+            url = kwargs["url"]
+            if "getHomePageLiveVersion" in url:
+                return make_resp({"code": 0, "data": {"curr_version": "8.15.0.11311", "build": 11311}})
+            if "getRoomInfoOld" in url:
+                return make_resp({"code": 0, "data": {"roomStatus": 1, "liveStatus": 0, "roomid": 1023256}})
+            raise AssertionError(f"Unexpected GET url: {url}")
+
+        def fake_post(**kwargs):
+            captured.update(kwargs)
+            return make_resp({"code": 0, "data": {"change": 1, "rtmp": {"addr": "rtmp://a", "code": "k"}}})
+
+        with patch.object(self.mod.requests, "get", side_effect=fake_get), \
+             patch.object(self.mod.requests, "post", side_effect=fake_post):
+            res = api.start_live(86, "pc_link")
+
+        self.assertEqual(res["code"], 0)
+        self.assertEqual(api.headers, original_headers)
+        self.assertEqual(captured["timeout"], 30)
+
+        headers = captured["headers"]
+        self.assertEqual(
+            headers["User-Agent"],
+            "LiveHime/8.15.0.11311 os/Windows pc_app/livehime build/11311 osVer/10.0_x86_64",
+        )
+        self.assertEqual(headers["Content-Type"], "application/x-www-form-urlencoded")
+        self.assertEqual(headers["buvid"], "dev-buvid3")
+        self.assertRegex(
+            headers["X-Event-TraceID"],
+            r"^PC_LINK:[0-9a-f-]{36}:\d+$",
+        )
+
+        params = dict(captured["params"])
+        self.assertEqual(params["type"], 2)
+        self.assertEqual(params["build"], "11311")
+        self.assertEqual(params["version"], "8.15.0.11311")
+        self.assertEqual(params["platform"], "pc_link")
+        self.assertEqual(params["room_id"], 1023256)
+        self.assertEqual(params["area_v2"], 86)
+
+        sign = params.pop("sign")
+        query = "&".join(f"{k}={v}" for k, v in sorted(params.items()))
+        expected_sign = hashlib.md5((query + "af125a0d5279fd576c1b4418a3e8276d").encode("utf-8")).hexdigest()
+        self.assertEqual(sign, expected_sign)
+
+    def test_start_live_web_and_android_platforms_use_matching_headers(self):
+        self.mod.BilibiliApiMaster._livehime_version_cache = {
+            "version": "8.15.0.11311",
+            "build": 11311,
+            "ts": 9999999999.0,
+        }
+        api = self.mod.BilibiliApiMaster(cookie=self.mod.dict2cookie(self.sample_cookies))
+        api._room_id = 1023256
+
+        for platform, expected_ua_fragment in [
+            ("web_link", "Chrome/120.0.0.0"),
+            ("android_link", "BiliApp/7.20.0 (Android 13; Pixel 6)"),
+        ]:
+            with self.subTest(platform=platform):
+                captured = {}
+
+                def fake_post(**kwargs):
+                    captured.update(kwargs)
+                    return make_resp({"code": 0, "data": {}})
+
+                with patch.object(self.mod.requests, "post", side_effect=fake_post):
+                    res = api.start_live(86, platform)
+
+                self.assertEqual(res["code"], 0)
+                self.assertIn(expected_ua_fragment, captured["headers"]["User-Agent"])
+                self.assertEqual(captured["headers"]["Content-Type"], "application/x-www-form-urlencoded")
+                self.assertEqual(captured["headers"]["buvid"], "dev-buvid3")
+                self.assertNotIn("X-Event-TraceID", captured["headers"])
+                self.assertEqual(captured["params"]["type"], 2)
+                self.assertEqual(captured["params"]["version"], "8.15.0.11311")
+                self.assertEqual(captured["params"]["build"], "11311")
+
+    def test_start_live_auto_supplements_and_persists_missing_buvid3(self):
+        self.mod.BilibiliApiMaster._livehime_version_cache = {
+            "version": "8.15.0.11311",
+            "build": 11311,
+            "ts": 9999999999.0,
+        }
+        legacy_cookies = {k: v for k, v in self.sample_cookies.items() if k != "buvid3"}
+        cfg_path = self.data_dir / "config.json"
+        cfg_path.write_text(
+            json.dumps({"DefaultUser": "12258089", "12258089": legacy_cookies}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self.mod.GlobalVariableOfData.scriptsUsersConfigFilepath = cfg_path
+        self.mod.GlobalVariableOfData.script_settings = self.settings
+        self.obs.obs_data_set_string(self.settings, "room_subArea_comboBox", "86")
+        self.obs.obs_data_set_string(self.settings, "live_streaming_platform_comboBox", "pc_link")
+
+        captured_post = {}
+
+        def fake_get(**kwargs):
+            url = kwargs["url"]
+            if "/finger/spi" in url:
+                return make_resp({"code": 0, "data": {"b_3": "auto-buvid3-xyz", "b_4": "auto-buvid4"}})
+            if "/getRoomInfoOld" in url:
+                return make_resp({"code": 0, "data": {"roomStatus": 1, "liveStatus": 0, "roomid": 1023256}})
+            raise AssertionError(f"Unexpected GET url: {url}")
+
+        def fake_post(**kwargs):
+            captured_post.update(kwargs)
+            return make_resp({"code": 60024, "message": "需要人脸认证"})
+
+        with patch.object(self.mod, "button_function_change_live_room_title"), \
+             patch.object(self.mod, "button_function_change_live_room_news"), \
+             patch.object(self.mod, "button_function_start_sub_area"), \
+             patch.object(self.mod, "button_function_face_auth") as mock_face_auth, \
+             patch.object(self.mod.requests, "get", side_effect=fake_get), \
+             patch.object(self.mod.requests, "post", side_effect=fake_post):
+            self.assertTrue(self.mod.button_function_start_live())
+            mock_face_auth.assert_called_once()
+
+        self.assertEqual(captured_post["headers"]["buvid"], "auto-buvid3-xyz")
+        self.assertIn("buvid3=auto-buvid3-xyz", captured_post["headers"]["cookie"])
+        saved_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_cfg["12258089"]["buvid3"], "auto-buvid3-xyz")
+
+    def test_get_latest_livehime_version_caches_and_falls_back(self):
+        self.mod.BilibiliApiMaster._livehime_version_cache = {"version": "", "build": 0, "ts": 0.0}
+        api = self.mod.BilibiliApiMaster(cookie=self.mod.dict2cookie(self.sample_cookies))
+
+        with patch.object(self.mod.requests, "get", side_effect=requests.exceptions.Timeout("timeout")):
+            self.assertEqual(api.get_latest_livehime_version(), ("7.64.0.10819", 10819))
+
+        with patch.object(
+            self.mod.requests,
+            "get",
+            return_value=make_resp({"code": 0, "data": {"curr_version": "8.20.0.12000", "build": 12000}}),
+        ) as mock_get:
+            self.assertEqual(api.get_latest_livehime_version(), ("8.20.0.12000", 12000))
+            self.assertEqual(api.get_latest_livehime_version(), ("8.20.0.12000", 12000))
+            self.assertEqual(mock_get.call_count, 1)
+
+    def test_button_function_face_auth_handles_logged_out_state(self):
+        cfg_path = self.data_dir / "config.json"
+        cfg_path.write_text(json.dumps({"DefaultUser": None}), encoding="utf-8")
+        self.mod.GlobalVariableOfData.scriptsUsersConfigFilepath = cfg_path
+        # Must not raise KeyError when no user is logged in
+        self.mod.button_function_face_auth()
 
 
 if __name__ == "__main__":
